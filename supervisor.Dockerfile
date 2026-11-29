@@ -15,7 +15,12 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip over TLS through our cloud egress: with OpenSSL 3.5 (current python:*-slim) the default
+# post-quantum key share makes the ClientHello larger, and ~30% of handshakes to PyPI's CDN hang
+# (pip read timeouts). Classic groups avoid it. Revert: drop the OPENSSL_CONF lines.
+RUN printf 'openssl_conf=i\n[i]\nssl_conf=s\n[s]\nsystem_default=d\n[d]\nGroups=X25519:P-256:P-384\n' > /tmp/openssl-classic.cnf \
+ && OPENSSL_CONF=/tmp/openssl-classic.cnf pip install --no-cache-dir -r requirements.txt \
+ && rm /tmp/openssl-classic.cnf
 
 COPY . .
 
