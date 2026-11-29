@@ -64,13 +64,9 @@ async def chat_endpoint(
     if request.channel == "whatsapp":
         source_lang, target_lang = whatsapp_languages(request.query, source_lang, target_lang)
 
-    logger.info(
-        f"Chat request received - session_id: {session_id}, user_id: {request.user_id}, "
-        f"channel: {request.channel}, "
-        f"authenticated_user: {user_info}, source_lang: {source_lang}, "
-        f"target_lang: {target_lang}, "
-        f"requested_langs: {request.source_lang}/{request.target_lang}, "
-        f"requested_persona: {request.persona}, query: {query}"
+    logger.debug(
+        "Chat request received channel=%s source_lang=%s target_lang=%s persona=%s query_chars=%s",
+        request.channel, source_lang, target_lang, resolved_persona, len(query or ""),
     )
 
     history_session_id = history_session_id_for_persona(session_id, resolved_persona)

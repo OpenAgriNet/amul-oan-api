@@ -99,10 +99,7 @@ if langfuse_public_key and langfuse_secret_key:
             or "https://cloud.langfuse.com"
         )
 
-        print(
-            f"Langfuse initializing: host={host}, release={release}, environment={environment}",
-            flush=True,
-        )
+        logger.info("Langfuse initializing release=%s environment=%s", release, environment)
 
         from langfuse import Langfuse
 
@@ -119,24 +116,21 @@ if langfuse_public_key and langfuse_secret_key:
 
         # Verify connection before enabling pydantic-ai OTEL instrumentation.
         if langfuse_client.auth_check():
-            print("Langfuse initialized successfully - authentication verified", flush=True)
+            logger.info("Langfuse initialized, authentication verified")
             has_otel_exporter = True
         else:
-            print("Langfuse authentication failed - traces will not be sent", flush=True)
+            logger.error("Langfuse authentication failed - traces will not be sent")
     except ImportError as e:
-        print(f"Langfuse package not available - tracing disabled ({e})", flush=True)
+        logger.warning("Langfuse package not available - tracing disabled", exc_info=True)
 else:
-    print(
-        "Langfuse not configured - LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY not set",
-        flush=True,
-    )
+    logger.warning("Langfuse not configured - LANGFUSE_PUBLIC_KEY or LANGFUSE_SECRET_KEY not set")
 
 # Enable Pydantic AI instrumentation if at least one exporter is configured.
 if has_otel_exporter:
     from pydantic_ai.agent import Agent
 
     Agent.instrument_all()
-    print("Pydantic AI instrumentation enabled", flush=True)
+    logger.info("Pydantic AI instrumentation enabled")
 
 
 def get_langfuse_client():

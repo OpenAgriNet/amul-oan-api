@@ -27,6 +27,8 @@ from typing import Any, Optional
 
 import httpx
 
+from app import log_context
+
 from agents.tools.telemetry import report_tool
 from agents.tools.scheme_codes import resolve_scheme_code
 from app.config import settings
@@ -95,7 +97,7 @@ async def _seeker_search_legs(
         payload["user_id"] = user_id
     if intent:
         payload["intent"] = intent
-    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s) as client:
+    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
         r = await client.post(url, json=payload)
         r.raise_for_status()
         data = r.json()
@@ -156,7 +158,7 @@ async def network_search_documents(query: str, top_k: int = 12) -> str:
         return "The document search is temporarily unavailable. Please try again shortly."
     items = _items(results.get(VET_LEG))[:top_k]
     if not items:
-        logger.info("network vet search returned no items query=%s", query)
+        logger.info("network vet search returned no items query_chars=%s", len(query or ""))
         report_tool("no_result", "no documents returned")
         return "No relevant documents were found on the network for this query."
     lines: list[str] = []

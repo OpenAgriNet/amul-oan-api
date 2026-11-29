@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 _request_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("request_id", default=None)
-_route: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("route", default=None)
+# The ASGI scope: the router puts the matched route on it during the request.
+_scope: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("scope", default=None)
 _request_started: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
     "request_started", default=None
 )
@@ -49,19 +50,15 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
-def start_request(header_value: Optional[str], route: Optional[str] = None) -> str:
+def start_request(header_value: Optional[str], scope: Optional[dict] = None) -> str:
     """Bind this request's id (the caller's ``X-Request-ID`` when it is a plain
     token, else a new one) and return it. Clears any turn left in the context."""
     rid = header_value if header_value and _SAFE_ID.fullmatch(header_value) else new_id()
     _request_id.set(rid)
-    _route.set(route)
+    _scope.set(scope)
     _request_started.set(time.perf_counter())
     _turn.set(None)
     return rid
-
-
-def set_route(route: Optional[str]) -> None:
-    _route.set(route)
 
 
 def begin_turn(
@@ -87,6 +84,13 @@ def set_turn_reason(reason: str) -> None:
         state.reason = reason
 
 
+def _route() -> Optional[str]:
+    scope = _scope.get()
+    if scope is None:
+        return None
+    return getattr(scope.get("route"), "path", None)
+
+
 def request_id() -> Optional[str]:
     return _request_id.get()
 
@@ -101,7 +105,7 @@ def snapshot() -> dict:
         "turn_id": state.turn_id if state else None,
         "trace_id": state.trace_id if state else None,
         "surface": state.surface if state else None,
-        "route": _route.get(),
+        "route": _route(),
         "elapsed_ms": int((time.perf_counter() - started) * 1000) if started is not None else None,
     }
 
