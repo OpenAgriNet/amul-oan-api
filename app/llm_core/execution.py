@@ -225,6 +225,7 @@ class FallbackEvent:
     latency_ms: int
     fell_back: bool
     committed: bool = False
+    surface: Optional[str] = None
 
 
 def emit(event: FallbackEvent) -> None:
@@ -237,7 +238,7 @@ def emit(event: FallbackEvent) -> None:
     ops metrics; revisit if a fallback event type is added there."""
     reason_value = event.reason.value
     from app import metrics
-    metrics.record_fallback(event.pipeline, reason_value, event.fell_back, event.committed)
+    metrics.record_fallback(event.pipeline, reason_value, event.fell_back, event.committed, event.surface)
 
     logger.warning(
         "oss_fallback pipeline=%s reason=%s fell_back=%s from=%s to=%s "
@@ -415,6 +416,7 @@ async def execute_with_fallback(
     run: Callable[[ExecutionTarget], Awaitable[Any]],
     chain: list[ExecutionTarget],
     trace_state: Any = None,
+    surface: Optional[str] = None,
 ) -> Any:
     """Run ``run(attempt)`` against each tier of the chain, falling back on a
     classified infrastructure failure and recording every failure via ``emit``.
@@ -457,6 +459,7 @@ async def execute_with_fallback(
                     emit(
                         FallbackEvent(
                             pipeline=pipeline,
+                            surface=surface,
                             session_id=session_id,
                             from_variant=attempt.route,
                             to_variant=chain[i + 1].route if will_fall_back else None,
@@ -484,7 +487,7 @@ async def execute_with_fallback(
                     health.record_success(attempt.endpoint)
                     _record_served(step, attempt, i, trace_state)
                     from app import metrics
-                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name)
+                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name, surface)
                     return result
                 finally:
                     if acquired:
@@ -612,6 +615,7 @@ async def stream_with_fallback(
     make_stream: Callable[[ExecutionTarget], AsyncIterator[Any]],
     chain: list[ExecutionTarget],
     trace_state: Any = None,
+    surface: Optional[str] = None,
 ) -> AsyncIterator[Any]:
     """Stream a chain tier with *first-token commit* semantics.
 
@@ -657,7 +661,7 @@ async def stream_with_fallback(
                     health.record_success(attempt.endpoint)
                     _record_served(step, attempt, i, trace_state)
                     from app import metrics
-                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name)
+                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name, surface)
                     return  # stream finished cleanly
                 except asyncio.CancelledError:
                     raise
@@ -668,6 +672,7 @@ async def stream_with_fallback(
                         emit(
                             FallbackEvent(
                                 pipeline=pipeline,
+                                surface=surface,
                                 session_id=session_id,
                                 from_variant=attempt.route,
                                 to_variant=None,
@@ -692,6 +697,7 @@ async def stream_with_fallback(
                     emit(
                         FallbackEvent(
                             pipeline=pipeline,
+                            surface=surface,
                             session_id=session_id,
                             from_variant=attempt.route,
                             to_variant=chain[i + 1].route if will_fall_back else None,
@@ -839,7 +845,7 @@ class ExecutionContext:
         from app import metrics
 
         metrics.record_served(
-            step.value, target.kind, target.provider, target.model_name
+            step.value, target.kind, target.provider, target.model_name, self.surface
         )
 
     async def run_adapter(
@@ -860,6 +866,7 @@ class ExecutionContext:
             run=invoke,
             chain=await self._chain(step, client_kind),
             trace_state=self._trace_state,
+            surface=self.surface,
         )
 
     async def run(self, step: Step, agent: Any, prompt: str, **run_kwargs: Any) -> Any:
@@ -894,6 +901,7 @@ class ExecutionContext:
             make_stream=make_stream,
             chain=await self._chain(step),
             trace_state=self._trace_state,
+            surface=self.surface,
         )) as chunks:
             async for chunk in chunks:
                 yield chunk
