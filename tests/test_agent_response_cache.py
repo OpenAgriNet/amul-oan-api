@@ -254,3 +254,53 @@ async def test_farmer_context_reads_a_whole_herd_from_the_cache_in_one_round_tri
     assert len(memory.multi_get_calls) == 1 and len(memory.multi_get_calls[0][0]) == 2 * len(tags)
     assert memory.get_calls == []
 
+
+
+@pytest.mark.asyncio
+async def test_banas_herd_reads_once_and_still_caps_visits(monkeypatch):
+    from agents import farmer_context
+    from agents.tools.beckn import amul
+    from agents.tools.models.animal import AnimalModel
+    from agents.tools.models.banas_visit import BanasOperatedVisitModel
+    from agents.tools.models.farmer import FarmerModel
+
+    memory = MemoryCache()
+    monkeypatch.setattr(response_cache, "cache", memory)
+    tags = [f"TAG{n:02d}" for n in range(20)]
+    for tag in tags:
+        animal_entry, visits_entry = amul.animal_cache_entries(tag, "U-BANAS", banas=True)
+        visits = [BanasOperatedVisitModel.model_validate({
+            "VisitCode": f"V{tag}-{d}", "VisitNoteDate": f"{d:02d}.{1 + int(tag[3:]) % 12:02d}.2026 10:00",
+        }) for d in range(1, 6)]
+        for (policy, identity), value in (
+            (animal_entry, amul._dump_optional_model(AnimalModel.model_validate({"tagNumber": tag}))),
+            (visits_entry, amul._dump_model_list(visits)),
+        ):
+            key = response_cache._cache_key(policy, identity)
+            memory.values[(response_cache._CACHE_NAMESPACE, key)] = {"version": response_cache._CACHE_VERSION, "value": value}
+
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Banas", "unionCode": "U-BANAS", "societyCode": "S1", "farmerCode": "F1", "tagNo": tags,
+        })]
+
+    async def technicians(**kwargs):
+        return []
+
+    async def no_live_call(*args, **kwargs):
+        raise AssertionError("cache hit expected")
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(amul, "_fetch_animal_profile_live", no_live_call)
+    monkeypatch.setattr(amul, "_fetch_banas_visits_live", no_live_call)
+
+    markdown = (await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")).markdown
+
+    assert len(memory.multi_get_calls) == 1 and len(memory.multi_get_calls[0][0]) == 40
+    assert memory.get_calls == []
+    assert markdown.count("##### Visit ") == 40
+    assert "only the 40 most recent of 100 are listed" in markdown
+    for tag in tags:
+        section = markdown.split(f"### Animal {tag}")[1].split("### Animal")[0]
+        assert "- **Older operated visits not shown:**" in section
