@@ -29,7 +29,8 @@ from openai import AsyncOpenAI
 from app.config import settings
 from app.llm_core import runtime
 from app.llm_core.config_model import Step, StepClientKind
-from app.llm_core.execution import BREAKER_EVIDENCE, ExecutionContext, classify
+from app.llm_core import outage
+from app.llm_core.execution import ExecutionContext, classify
 from app.services.translation import _get_langfuse
 from helpers.utils import get_logger, get_prompt
 
@@ -302,8 +303,9 @@ async def check_moderation(
 
     With the pipeline's ``fallback_enabled`` (standard path): route by the session
     *variant* (OSS for OSS sessions, managed for legacy) through the OSS->managed
-    fallback chain. When the tiers are down (the last failure a timeout,
-    connection error, 5xx, 429 or OOM) it **fails OPEN**: an ``in_scope`` allow with ``failed_open=True``, so the call goes on,
+    fallback chain. When the tiers are down (an attempt failed on a timeout,
+    connection error, 5xx, 429, OOM or exhausted budget, and none on bad output)
+    it **fails OPEN**: an ``in_scope`` allow with ``failed_open=True``, so the call goes on,
     bookings included (logged by FarmerContext.ensure_in_scope). The voice pipeline
     file's ``moderation_fail_open: false`` makes it fail closed instead (an
     ``unavailable`` reject). A config with no moderation tier at all, output that
@@ -342,6 +344,8 @@ async def check_moderation(
     # False until a moderation tier is found: a config with none anywhere is a
     # deploy error, and stays closed rather than letting every call through.
     resolved = False
+    # How each attempt failed (app.llm_core.outage), for the fail-open decision.
+    failure_kinds: list[str] = []
 
     async def _run(attempt):
         # Each attempt is the tier the fallback walker picked, used as it is.
@@ -365,10 +369,16 @@ async def check_moderation(
             actual_provider = attempt.provider
             actual_model = attempt.model_name
             return verdict
+        except asyncio.CancelledError:
+            # The walker's tier deadline (it then raises TimeoutError); a hang-up
+            # cancels the whole check instead, and then nothing reads this.
+            failure_kinds.append(outage.OUTAGE)
+            raise
         except Exception as exc:
             attempt_info["status"] = "error"
             attempt_info["error_class"] = type(exc).__name__
             attempt_info["error_reason"] = classify(exc).value
+            failure_kinds.append(outage.failure_kind(exc))
             raise
 
     try:
@@ -404,14 +414,15 @@ async def check_moderation(
         fallback_used = len(attempts) > 1 and attempts[0].get("status") == "error"
         if (
             resolved
-            and classify(e) in BREAKER_EVIDENCE
+            and outage.tiers_were_down(failure_kinds)
             and runtime.surface_setting("voice", "moderation_fail_open", True)
         ):
-            # The tiers were down (timeout, connection, 5xx, 429 or a spend limit,
-            # OOM): the call goes on. A booking on it goes on too and is logged
-            # (FarmerContext.ensure_in_scope); only a real reject stops one. Any
-            # other error (a client that cannot be built, a reply with no choices)
-            # is not clearly the tiers being down, and fails closed.
+            # The tiers were down (an attempt failed on a timeout, connection, 5xx,
+            # 429, OOM or an exhausted budget, none on bad output): the call goes
+            # on. A booking on it goes on too and is logged (ensure_in_scope); only
+            # a real reject stops one. Attempts that failed only on other errors (a
+            # client that cannot be built, a reply with no choices) are not clearly
+            # an outage, and fail closed.
             logger.warning(
                 "moderation gave no verdict on any tier; failing open: %s", type(e).__name__,
                 extra={"event": "moderation_failed_open", "step": "moderation", "error_type": type(e).__name__},

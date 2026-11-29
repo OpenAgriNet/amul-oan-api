@@ -417,6 +417,61 @@ def test_unparseable_moderation_output_or_an_unknown_error_fails_closed(monkeypa
     )
 
 
+class _BudgetExceeded(Exception):
+    """As LiteLLM answers a key out of budget: a 400 whose message names it."""
+    status_code = 400
+
+
+@pytest.mark.parametrize("second, opens", [
+    (_BudgetExceeded("ExceededTokenBudget: Current spend for token: N; Max Budget for Token: N"), True),
+    (UnexpectedModelBehavior("output validation failed"), False),
+    # Not clearly an outage by itself, but the first tier timed out.
+    (RuntimeError("?"), True),
+])
+def test_every_attempt_decides_not_only_the_last(monkeypatch, second, opens):
+    """The self-hosted tier times out, then the managed tier fails: out of budget
+    is still an outage (open); bad output there is not (closed)."""
+    from app.llm_core import execution as llm_execution
+    from app.llm_core import runtime
+    from app.llm_core.config_model import NamedProfile, PipelineConfig, Provider, Step, StepConfig, Tier
+
+    patch_turn(monkeypatch)
+    monkeypatch.setattr(llm_execution, "emit", lambda event: None)
+    monkeypatch.setattr(llm_execution.health, "record_failure", lambda *a, **k: None)
+    monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
+    failures = iter([TimeoutError("oss tier timed out"), second])
+
+    async def _moderate(user_message, model=None):
+        raise next(failures)
+
+    monkeypatch.setattr(chat_service.moderation_agent, "run", _moderate)
+    managed = Tier(provider=Provider.OPENAI, model="gpt")
+    config = runtime.normalize_config(PipelineConfig(
+        profiles=[NamedProfile(name="oss", weight=100, steps={
+            Step.MODERATION: StepConfig(tiers=[Tier(provider=Provider.VLLM, model="gemma", endpoint="http://oss:8020/v1"), managed]),
+            Step.AGENT: StepConfig(tiers=[managed]),
+        })],
+        fallback_enabled=True,
+    ))
+    turn = _turn()
+
+    async def _go():
+        return await chat_service._chat_agent_input(
+            turn,
+            Pretranslated(query="How much water?", lang="gu"),
+            execution=llm_core.ExecutionContext(session_id="s", config=config, profile_name="oss"),
+            scheduler=_Scheduler(),
+            translate_to="gu",
+        )
+
+    built = asyncio.run(_go())
+
+    assert next(failures, None) is None, "both tiers were tried"
+    assert isinstance(built, AgentInput) is opens
+    if not opens:
+        assert built.label == "fail-closed"
+
+
 def test_moderation_tiers_down_fail_closed_when_fail_open_is_off(monkeypatch):
     from app.llm_core import runtime
 

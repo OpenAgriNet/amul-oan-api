@@ -297,6 +297,55 @@ def test_a_reply_with_no_choices_on_every_tier_fails_closed(oss_on, monkeypatch)
     assert v.category == "unavailable" and v.rejected and v.failed_closed
 
 
+class _Status(Exception):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize("managed, opens", [
+    # LiteLLM's answer for a key out of budget: a 400 naming the budget.
+    (_Status(400, "Budget has been exceeded! Current cost: N, Max budget: N"), True),
+    # The 11-29 incident: OpenAI's project spend limit, passed on by LiteLLM as a 429.
+    (_Status(429, "RateLimitError: OpenAIException - Your project has reached its configured enforced spend limit"), True),
+    # Managed answered, with output the strict parser cannot read.
+    ("garbage", False),
+    # Not clearly an outage by itself, but the first tier timed out.
+    (IndexError("list index out of range"), True),
+])
+def test_every_attempt_decides_not_only_the_last(oss_on, monkeypatch, managed, opens):
+    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+        if model == "gemma":
+            raise asyncio.TimeoutError()
+        if isinstance(managed, Exception):
+            raise managed
+        return _resp(managed)
+
+    monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
+    # Keep the timeouts here from tripping the breaker for later tests, and the
+    # 429's one bounded retry instant.
+    monkeypatch.setattr(llm_execution.health, "record_failure", lambda *a, **k: None)
+    monkeypatch.setattr(llm_execution, "_retry_after_seconds", lambda exc: 0)
+
+    v = _check("hi", execution=_execution(fallback=True))
+    assert v.attempts[0]["tier"] == "oss" and v.attempts[-1]["tier"] == "managed"
+    if opens:
+        assert v.category == "in_scope" and v.failed_open
+    else:
+        assert v.category == "unavailable" and v.rejected and v.failed_closed
+
+
+def test_failure_kinds():
+    from app.llm_core import outage
+
+    assert outage.failure_kind(_Status(400, "ExceededTokenBudget: Current spend for token")) == outage.OUTAGE
+    assert outage.failure_kind(_Status(400, "At most N image(s) may be provided")) == outage.OTHER
+    assert outage.failure_kind(type("UnexpectedModelBehavior", (Exception,), {})("bad")) == outage.BAD_OUTPUT
+    assert outage.tiers_were_down([outage.OUTAGE, outage.OTHER])
+    assert not outage.tiers_were_down([outage.OUTAGE, outage.BAD_OUTPUT])
+    assert not outage.tiers_were_down([outage.OTHER, outage.OTHER])
+
+
 def test_valid_reject_on_oss_does_not_fall_back(oss_on, monkeypatch):
     async def fake_create(client, model, text, source_lang, recent_history_text=""):
         return _resp('{"category": "offensive", "reason": "abuse"}')
