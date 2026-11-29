@@ -24,7 +24,7 @@ class IdleClosingPool(BlockingConnectionPool):
 
     redis-py pools never close a connection once it's back in the pool, so each
     worker held its busiest moment's connection count for the life of the pod.
-    Here a command waits (up to ``timeout``) for a free connection once
+    Here a command waits (up to ``timeout``, then ConnectionError) for a free connection once
     ``max_connections`` are out, and a connection unused for ``idle_timeout``
     seconds is closed on the next release.
 
@@ -41,14 +41,16 @@ class IdleClosingPool(BlockingConnectionPool):
         connection.amul_idle_since = time.monotonic()
         await ConnectionPool.release(self, connection)
         await self._close_idle()
-        await asyncio.shield(self._wake_waiter())
+        # A waiter registers in the same step as its failed check, so none is missed.
+        if self._condition._waiters:
+            await asyncio.shield(self._wake_waiter())
 
     async def _close_idle(self):
         cutoff = time.monotonic() - self.idle_timeout
         stale = [c for c in self._available_connections if getattr(c, "amul_idle_since", cutoff) < cutoff]
-        for conn in stale:
+        for conn in stale:  # all out of the pool before the first await
             self._available_connections.remove(conn)
-            # nowait closes the socket before the coroutine's first await.
+        for conn in stale:
             await conn.disconnect(nowait=True)
 
     async def _wake_waiter(self):
@@ -59,7 +61,7 @@ class IdleClosingPool(BlockingConnectionPool):
 def _pool_kwargs() -> dict:
     return {
         "idle_timeout": settings.redis_pool_idle_timeout_s,
-        "timeout": settings.redis_socket_timeout,
+        "timeout": settings.redis_pool_timeout_s,
         "health_check_interval": settings.redis_health_check_interval_s,
     }
 
