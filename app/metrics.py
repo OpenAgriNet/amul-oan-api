@@ -161,6 +161,16 @@ if _ENABLED:
         **_reg_kw,
     )
 
+    # How each chat/voice turn ended (run_turn's exit, plus the reply paths that
+    # answer with a "facing difficulties" line). A stream that ends without a
+    # completed answer is still HTTP 200, so this is the turn failure rate.
+    _turn_outcome_total = Counter(
+        "turn_outcome_total",
+        "Chat/voice turns by surface, outcome (success|error|cancelled) and reason.",
+        ["surface", "outcome", "reason"],
+        **_reg_kw,
+    )
+
 _BREAKER_STATE_CODES = {"closed": 0, "half_open": 1, "half-open": 1, "open": 2}
 
 
@@ -192,6 +202,28 @@ def record_fallback(
     try:
         _fallback_total.labels(
             _s(surface), _s(step), _s(reason), _s(bool(fell_back)).lower(), _s(bool(committed)).lower()
+        ).inc()
+    except Exception:
+        pass
+
+
+_TURN_SURFACES = frozenset({"chat", "voice"})
+_TURN_OUTCOMES = frozenset({"success", "error", "cancelled"})
+_TURN_REASONS = frozenset(
+    {"", "client_disconnect", "empty_answer", "stream_error", "all_tiers_failed", "budget_exceeded"}
+)
+
+
+def record_turn_outcome(surface: str, outcome: str, reason: str = "") -> None:
+    """Count one turn's end in ``turn_outcome_total``. Unknown label values
+    become "other" so the label set stays bounded. Never raises."""
+    if not _ENABLED:
+        return
+    try:
+        _turn_outcome_total.labels(
+            surface if surface in _TURN_SURFACES else "other",
+            outcome if outcome in _TURN_OUTCOMES else "other",
+            reason if reason in _TURN_REASONS else "other",
         ).inc()
     except Exception:
         pass
