@@ -248,3 +248,51 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
     asyncio.run(drive())
     assert state["produced"] >= 3
     assert state["closed"] is True
+
+
+@pytest.mark.parametrize("hangup", ["aclose", "cancel"])
+def test_hangup_closes_source_in_its_own_task(monkeypatch, hangup):
+    """A model stream holds an HTTP response open until its generator is closed,
+    and pydantic-ai's generators can only be closed in the task that runs them.
+    A caller that hangs up while the producer waits on the queue must get the
+    source closed there, not left for the garbage collector to close in another
+    task (which fails in pydantic-ai and leaks the pooled connection)."""
+    monkeypatch.setattr(fb, "emit", lambda event: None)
+    state = {}
+
+    async def source(target):
+        state["task"] = asyncio.current_task()
+        try:
+            while True:
+                yield "chunk"
+        finally:
+            state["closed_in"] = asyncio.current_task()
+
+    async def drive():
+        stream = fb.stream_with_fallback(
+            step=Step.AGENT,
+            session_id="s1",
+            make_stream=source,
+            chain=[_chain(ttft_ms=100)[0]],
+        )
+        first = asyncio.Event()
+
+        async def consume():
+            async for _ in stream:
+                first.set()
+                await asyncio.sleep(10)  # a slow caller; the producer fills the queue
+
+        consumer = asyncio.create_task(consume())
+        await first.wait()
+        await asyncio.sleep(0.01)
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        if hangup == "aclose":  # the caller closes the stream (a gate decline)
+            await stream.aclose()
+        else:  # the caller just drops it
+            del consumer, stream
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+    asyncio.run(drive())
+    assert state.get("closed_in") is state["task"]
