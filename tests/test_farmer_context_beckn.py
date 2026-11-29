@@ -135,3 +135,53 @@ async def test_chat_context_preserves_farmer_and_animal_when_visit_lookup_fails(
     assert "gir" in markdown
     assert unions == ["banas"]
     assert location["district"] == "banaskantha"
+
+
+@pytest.mark.asyncio
+async def test_operated_visits_are_capped_newest_first(monkeypatch):
+    """amul-oan-api#651: every visit of every animal went into the prompt and
+    overflowed Gemma's context. Keep the newest 3 per animal, 40 in all."""
+    from agents.tools.models.banas_visit import BanasOperatedVisitModel
+
+    tags = [f"TAG{i:02d}" for i in range(20)]
+
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Banas", "unionCode": "U1", "societyCode": f"S{r}",
+            "farmerCode": f"F{r}", "tagNo": tags[r * 10:(r + 1) * 10],
+        }) for r in range(2)]
+
+    async def animal(tag, **kwargs):
+        return AnimalModel.model_validate({"tagNumber": tag})
+
+    async def visits(tag, **kwargs):
+        # Source order is not trusted: oldest first here. Day d is visit V<tag>-d.
+        return [BanasOperatedVisitModel.model_validate({
+            "VisitCode": f"V{tag}-{d:02d}",
+            "VisitNoteDate": f"{d:02d}.{1 + int(tag[3:]) % 12:02d}.2026 10:00",
+        }) for d in range(1, 11)]
+
+    async def technicians(**kwargs):
+        return []
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_animal_profile", animal)
+    monkeypatch.setattr(farmer_context, "fetch_banas_visits", visits)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+
+    markdown = (await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")).markdown
+
+    assert markdown.count("##### Visit ") == 40
+    header = markdown.split("## Farmer 1")[0]
+    assert "only the 40 most recent of 200 are listed" in header
+    assert 'An animal with an "Older operated visits not shown" line' in header
+    # TAG11 has the latest month (December): its newest three, newest first.
+    section = markdown.split("### Animal TAG11")[1].split("### Animal")[0]
+    assert "- **Older operated visits not shown:** 7" in section
+    assert [line.split()[-1] for line in section.splitlines() if "Visit code" in line] == [
+        "VTAG11-10", "VTAG11-09", "VTAG11-08",
+    ]
+    # TAG00 (January) is among the oldest: all its visits fall outside the 40.
+    section = markdown.split("### Animal TAG00")[1].split("### Animal")[0]
+    assert "- **Older operated visits not shown:** 10" in section
+    assert "Visit code" not in section
