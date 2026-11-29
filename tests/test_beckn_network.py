@@ -449,7 +449,7 @@ def _big_union_catalogue(desc="Banas union યોજનાની scheme text. " 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query", ["યોજનાઓ વિશે જણાવો", "Banas schemes", ""])
+@pytest.mark.parametrize("query", ["યોજનાઓ વિશે જણાવો", "બનાસ ડેરી યોજનાઓની માહિતી આપો", "Banas schemes", ""])
 async def test_large_union_catalogue_becomes_a_short_list_for_a_generic_query(query):
     """amul-oan-api#651: a Gujarati or generic query matched every record and
     returned the whole catalogue (~210k chars) into the prompt. A generic word
@@ -460,8 +460,9 @@ async def test_large_union_catalogue_becomes_a_short_list_for_a_generic_query(qu
         out = await bn.network_union_schemes(query, union="banas")
     assert len(out) < bn.SCHEME_RESULT_MAX_CHARS + 600
     records = json.loads(out.split("\n\nNOTE: ")[0])
-    assert len(records) > 3 and all("summary" in r and "description" not in r for r in records)
-    assert "short list of 50 union schemes" in out
+    assert len(records) == 50 and all("description" not in r for r in records)
+    assert "list of the union's 50 schemes" in out
+    assert "None of their titles matched" not in out
 
 
 @pytest.mark.asyncio
@@ -487,6 +488,25 @@ async def test_central_record_is_kept_first_when_union_results_are_cut():
         out = await bn.network_union_schemes("Kisan Credit Card", union="banas")
     records = json.loads(out.split("\n\nNOTE: ")[0])
     assert records[0]["scheme_title"] == "Kisan Credit Card"
+    assert len(out) < bn.SCHEME_RESULT_MAX_CHARS + 600
+    # No union scheme "matches" through a word of the central scheme's name.
+    assert all("description" not in r for r in records[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("union_text", ["Show your card at the society. ", "Example union text. "])
+async def test_central_record_keeps_its_full_text_when_union_rows_are_cut(union_text):
+    """Re-review of #651: union rows were cut AFTER the central record had been
+    shortened to an even share, leaving KCC with 512 of 6,200 chars."""
+    kcc_text = "Kisan Credit Card details. " * 230
+    kcc = [{"id": "kcc", "descriptor": {"name": "Kisan Credit Card", "long_desc": kcc_text}, "tags": []}]
+    union = _big_union_catalogue(union_text * 140)
+    fake = _RealisticSeekerClient(union_items=union)
+    fake._match = lambda leg, q: union if leg == bn.SCHEMES_LEG else [it for it in kcc if it["id"] == q]
+    with patch.object(bn.httpx, "AsyncClient", return_value=fake):
+        out = await bn.network_union_schemes("Kisan Credit Card", union="banas")
+    records = json.loads(out.split("\n\nNOTE: ")[0])
+    assert records[0]["description"] == kcc_text
     assert len(out) < bn.SCHEME_RESULT_MAX_CHARS + 600
 
 
