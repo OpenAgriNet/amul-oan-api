@@ -334,6 +334,8 @@ def _chat_agent_input(turn, *, translate_to="gu", scheduler=None):
 
 def _moderation(monkeypatch, *, category="valid_agricultural", action="allow", fails=False):
     async def _moderate(user_message, model=None):
+        if isinstance(fails, BaseException):
+            raise fails
         if fails:
             raise RuntimeError("moderation down")
         return SimpleNamespace(output=SimpleNamespace(category=category, action=action))
@@ -384,14 +386,50 @@ def test_a_rejected_query_is_declined_as_moderation_rejected(monkeypatch):
     assert declined.history_pair is None
 
 
-def test_a_failed_moderation_gets_the_fail_closed_line_as_an_error(monkeypatch):
+class _RateLimited(Exception):
+    status_code = 429
+
+
+@pytest.mark.parametrize("down", [TimeoutError("tier timed out"), ConnectionError("refused"), _RateLimited("spend cap")])
+def test_moderation_tiers_down_goes_on_to_the_agent_and_can_book(monkeypatch, down):
     patch_turn(monkeypatch)
-    _moderation(monkeypatch, fails=True)
+    _moderation(monkeypatch, fails=down)
+
+    built = _chat_agent_input(_turn())
+
+    assert isinstance(built, AgentInput)
+    assert built.deps.moderation_str is None
+    assert asyncio.run(built.deps.ensure_in_scope()) is True
+
+
+class UnexpectedModelBehavior(Exception):
+    """Named as pydantic-ai's: output that failed validation on every retry."""
+
+
+@pytest.mark.parametrize("broken", [UnexpectedModelBehavior("output validation failed"), RuntimeError("?")])
+def test_unparseable_moderation_output_or_an_unknown_error_fails_closed(monkeypatch, broken):
+    patch_turn(monkeypatch)
+    _moderation(monkeypatch, fails=broken)
     monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
 
-    failed = _chat_agent_input(_turn())
+    assert _chat_agent_input(_turn()) == ClassifierResult(
+        canned_text=chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN, label="fail-closed", outcome="error"
+    )
 
-    assert failed == ClassifierResult(
+
+def test_moderation_tiers_down_fail_closed_when_fail_open_is_off(monkeypatch):
+    from app.llm_core import runtime
+
+    real = runtime.surface_setting
+    monkeypatch.setattr(
+        runtime, "surface_setting",
+        lambda surface, name, fallback: False if name == "moderation_fail_open" else real(surface, name, fallback),
+    )
+    patch_turn(monkeypatch)
+    _moderation(monkeypatch, fails=TimeoutError("tier timed out"))
+    monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
+
+    assert _chat_agent_input(_turn()) == ClassifierResult(
         canned_text=chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN, label="fail-closed", outcome="error"
     )
 

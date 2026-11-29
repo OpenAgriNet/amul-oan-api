@@ -133,5 +133,13 @@ def test_a_moderation_fail_closed_turn_is_counted_as_moderation_failed(monkeypat
         return seen
 
     monkeypatch.setattr("tests.test_chat_turn_contract.patch_turn", _patch)
+    # A timed-out tier fails open by default; this is the fail-closed turn.
+    from app.llm_core import runtime
+
+    real = runtime.surface_setting
+    monkeypatch.setattr(
+        runtime, "surface_setting",
+        lambda surface, name, fallback: False if name == "moderation_fail_open" else real(surface, name, fallback),
+    )
     _drive(monkeypatch, source_lang="en", target_lang="en")
     assert counted == [("chat", "error", "moderation_failed")]
