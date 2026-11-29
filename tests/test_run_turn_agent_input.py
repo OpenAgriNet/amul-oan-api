@@ -418,8 +418,12 @@ def test_unparseable_moderation_output_or_an_unknown_error_fails_closed(monkeypa
 
 
 class _BudgetExceeded(Exception):
-    """As LiteLLM answers a key out of budget: a 400 whose message names it."""
+    """As LiteLLM answers a key out of budget: a 400 with error type budget_exceeded."""
     status_code = 400
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.body = {"message": message, "type": "budget_exceeded", "code": "400"}
 
 
 @pytest.mark.parametrize("second, opens", [
