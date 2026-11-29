@@ -76,6 +76,8 @@ async def lifespan(app: FastAPI):
     await stop_cattle_listings_refresher()
     await stop_farmer_refresh_worker()
     await stop_scheme_scheduler()
+    from app.core.cache import close_redis
+    await close_redis()  # after every Redis user above; the telemetry worker doesn't use it
     await stop_telemetry_worker()
     logger.info("shutdown", extra={"event": "app_shutdown"})
 

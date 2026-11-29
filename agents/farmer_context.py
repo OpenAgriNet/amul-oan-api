@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 from agents.tools.farmer import normalize_phone_to_mobile
 from agents.tools.beckn.amul import (
+    animal_cache_entries,
     fetch_authenticated_farmers,
     fetch_animal_profile,
     fetch_banas_visits,
@@ -33,6 +34,7 @@ from agents.tools.models.union import (
     canonical_union_name,
     is_ai_call_banned_union,
 )
+from agents.tools.response_cache import prefetched
 from agents.tools.telemetry import reason
 from app.observability import get_langfuse_client
 import logging
@@ -455,24 +457,27 @@ async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) ->
 
     technician_sections = await _ai_technician_sections(farmers)
     farmer_animals: list[list[tuple[Any, ...]]] = []
-    for farmer in farmers:
-        tags = farmer.animal_tags or []
-        canonical_union = canonical_union_name(farmer.union_name)
-        include_banas_visit = canonical_union == UnionName.BANAS.value
-        include_cvcc_health = canonical_union == UnionName.KAIRA.value
-        animal_contexts = await asyncio.gather(
-            *(
-                _get_animal_context_bundle(
-                    tag,
-                    include_banas_visit,
-                    include_cvcc_health,
-                    farmer.union_name,
-                    farmer.union_code,
+    # One MGET for every tag's cached records, instead of a GET per record
+    # fanned out across pooled connections. Cache misses still fetch per tag.
+    async with prefetched(_animal_cache_entries(farmers)):
+        for farmer in farmers:
+            tags = farmer.animal_tags or []
+            canonical_union = canonical_union_name(farmer.union_name)
+            include_banas_visit = canonical_union == UnionName.BANAS.value
+            include_cvcc_health = canonical_union == UnionName.KAIRA.value
+            animal_contexts = await asyncio.gather(
+                *(
+                    _get_animal_context_bundle(
+                        tag,
+                        include_banas_visit,
+                        include_cvcc_health,
+                        farmer.union_name,
+                        farmer.union_code,
+                    )
+                    for tag in tags
                 )
-                for tag in tags
             )
-        )
-        farmer_animals.append(list(animal_contexts))
+            farmer_animals.append(list(animal_contexts))
 
     # Visits are capped across ALL records on the mobile: rendering every visit
     # overflowed Gemma's context (amul-oan-api#651).
@@ -830,6 +835,21 @@ async def _fetch_or_none(
         return None
     _record_lookup(_PROVIDER_OF_LABEL.get(label, label))
     return result
+
+
+def _animal_cache_entries(farmers: list[FarmerModel]) -> list:
+    """The response-cache entries the animal gather below reads, in one list."""
+    entries = []
+    for farmer in farmers:
+        union = canonical_union_name(farmer.union_name)
+        for tag in farmer.animal_tags or []:
+            entries += animal_cache_entries(
+                tag,
+                farmer.union_code,
+                banas=union == UnionName.BANAS.value and bool(farmer.union_code),
+                cvcc=union == UnionName.KAIRA.value and bool(farmer.union_code),
+            )
+    return entries
 
 
 async def _no_extra_animal_record() -> None:
