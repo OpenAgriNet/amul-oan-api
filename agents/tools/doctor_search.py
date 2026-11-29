@@ -153,7 +153,7 @@ async def doctor_search_documents(query: str, top_k: int = 8) -> str:
     if not settings.doctor_search_url:
         return await search_documents(query, top_k)
     normalized = _expand_veterinary_synonyms(_validate_search_query(query))
-    logger.info("Doctor document search via Qdrant query=%s", normalized)
+    logger.info("Doctor document search via Qdrant query_chars=%s", len(normalized or ""))
     try:
         hits = await _qdrant_search(normalized)
     except Exception as exc:

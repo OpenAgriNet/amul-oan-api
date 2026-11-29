@@ -184,7 +184,8 @@ async def check_non_meaningful_streak(
             )
             return verdict
     except asyncio.TimeoutError:
-        logger.error(
+        # Fails open: the turn goes on, so degraded, not failed.
+        logger.warning(
             "Non-meaningful classifier timed out - source_lang=%s timeout=%.2fs turn_count=%s",
             source_lang,
             settings.voice_non_meaningful_timeout_seconds,
@@ -192,10 +193,12 @@ async def check_non_meaningful_streak(
         )
         return _allow("classifier timeout", failed_open=True)
     except Exception as e:
-        logger.error(
+        logger.warning(
             "Non-meaningful classifier failed - source_lang=%s error=%s turn_count=%s",
             source_lang,
-            e,
+            type(e).__name__,
             len(turns[-5:]),
+            extra={"event": "non_meaningful_classifier_failed", "step": "non_meaningful",
+                   "error_type": type(e).__name__, "outcome": "degraded"},
         )
         return _allow(f"classifier error: {type(e).__name__}", failed_open=True)

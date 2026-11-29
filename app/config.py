@@ -342,8 +342,10 @@ class Settings(BaseSettings):
     farmer_cache_retention_seconds: int = int(os.getenv("FARMER_CACHE_RETENTION_SECONDS", str(60 * 60 * 24 * 7)))
 
     # Logging Configuration
-    log_level: str = "INFO"
-    log_format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    # LOG_LEVEL: unset = WARNING in production, INFO elsewhere (app/logging_setup.py).
+    log_level: Optional[str] = None
+    # LOG_FORMAT: "json" (one JSON object per line, the default) or "text" for local runs.
+    log_format: str = "json"
 
     # Telemetry Queue Configuration
     telemetry_queue_max_size: int = 1000

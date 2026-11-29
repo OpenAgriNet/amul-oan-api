@@ -37,6 +37,9 @@ from agents.tools.models.farmer_transport import AnimalRecord, FarmerDataEnvelop
 from agents.tools.models.union import is_ai_call_banned_union
 from agents.tools.beckn.amul import fetch_animal_profile, search_ai_technicians
 from agents.tools.farmer import normalize_phone_to_mobile
+import logging
+
+from app.logging_setup import log_every
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -302,8 +305,8 @@ async def _normalize_for_consumer(
         return None
     if _is_authoritative_envelope(envelope):
         return envelope
-    logger.info(
-        "Farmer cache read: non_authoritative phone_hash=%s lookup_status=%s",
+    logger.debug(
+            "Farmer cache read: non_authoritative phone_hash=%s lookup_status=%s",
         _phone_log_hash(phone),
         envelope.lookupStatus,
     )
@@ -589,7 +592,7 @@ async def _revalidate_stale_read(
     phone_hash = _phone_log_hash(phone)
 
     if not envelope.stale:
-        logger.info(
+        logger.debug(
             "Farmer cache read: cache_hit_fresh phone_hash=%s lookup_status=%s",
             phone_hash,
             envelope.lookupStatus,
@@ -598,23 +601,23 @@ async def _revalidate_stale_read(
 
     if allow_block_fetch and exceeds_max_serve_stale(envelope):
         if await _enqueue_backoff_active(phone):
-            logger.info(
-                "Farmer cache read: cold_fetch_deferred phone_hash=%s "
+            logger.debug(
+            "Farmer cache read: cold_fetch_deferred phone_hash=%s "
                 "lookup_status=%s reason=retry_backoff",
                 phone_hash,
                 envelope.lookupStatus,
             )
             return envelope
 
-        logger.info(
+        logger.debug(
             "Farmer cache read: cold_fetch phone_hash=%s lookup_status=%s reason=max_serve_stale",
             phone_hash,
             envelope.lookupStatus,
         )
         refreshed = await refresh_farmer_data_bounded(phone)
         if refreshed is not None:
-            logger.info(
-                "Farmer cache read: cold_fetch_success phone_hash=%s lookup_status=%s",
+            logger.debug(
+            "Farmer cache read: cold_fetch_success phone_hash=%s lookup_status=%s",
                 phone_hash,
                 refreshed.lookupStatus,
             )
@@ -628,8 +631,8 @@ async def _revalidate_stale_read(
         return envelope
 
     await enqueue_farmer_refresh(phone)
-    logger.info(
-        "Farmer cache read: cache_hit_stale_enqueued phone_hash=%s lookup_status=%s stale_reason=%s",
+    logger.debug(
+            "Farmer cache read: cache_hit_stale_enqueued phone_hash=%s lookup_status=%s stale_reason=%s",
         phone_hash,
         envelope.lookupStatus,
         envelope.staleReason,
@@ -669,15 +672,15 @@ async def get_or_fetch_farmer_data(phone: str) -> Optional[FarmerDataEnvelope]:
         return await _normalize_for_consumer(phone, result)
 
     if await _enqueue_backoff_active(phone):
-        logger.info(
+        logger.debug(
             "Farmer cache read: cold_fetch_deferred phone_hash=%s reason=retry_backoff",
             _phone_log_hash(phone),
         )
         _note_failure("retry_backoff")
         return None
 
-    logger.info(
-        "Farmer cache read: cold_fetch phone_hash=%s reason=cache_miss",
+    logger.debug(
+            "Farmer cache read: cold_fetch phone_hash=%s reason=cache_miss",
         _phone_log_hash(phone),
     )
     refreshed = await refresh_farmer_data_bounded(phone)
@@ -1047,9 +1050,8 @@ async def _fetch_ai_technicians(records: list[FarmerRecord]) -> list[dict]:
         union_name = data.get("unionName") or data.get("union_name")
         if is_ai_call_banned_union(union_name if isinstance(union_name, str) else None):
             logger.info(
-                "Skipping AI technician lookup; union is banned from AI-call booking union=%s farmer=%s",
+                "Skipping AI technician lookup; union is banned from AI-call booking union=%s",
                 union_name,
-                data.get("farmerName"),
             )
             continue
         union_code = data.get("unionCode") or data.get("union_code")
@@ -1072,11 +1074,15 @@ async def _fetch_ai_technicians(records: list[FarmerRecord]) -> list[dict]:
             )
             return (union_code, society_code), technicians
         except Exception as e:
-            logger.warning(
+            # One per farmer request while the provider is down: once per 5 min per worker is enough.
+            log_every(
+                logger, logging.WARNING, "ai_technician_lookup_failed", 300.0,
                 "AI technician lookup failed for union=%s society=%s: %s",
                 union_code,
                 society_code,
                 e,
+                extra={"event": "ai_technician_lookup_failed", "step": "farmer_context",
+                       "error_type": type(e).__name__},
             )
             return (union_code, society_code), None
 

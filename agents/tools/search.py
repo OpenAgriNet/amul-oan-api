@@ -104,7 +104,7 @@ async def search_documents(query: str, top_k: int = 8) -> str:
     """
     try:
         normalized = _expand_veterinary_synonyms(_validate_search_query(query))
-        logger.info("Veterinary document search via Beckn query=%s", normalized)
+        logger.info("Veterinary document search via Beckn query_chars=%s", len(normalized or ""))
         return await network_search_documents(normalized, top_k)
     except ModelRetry:
         raise

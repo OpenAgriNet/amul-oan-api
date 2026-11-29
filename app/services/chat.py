@@ -11,7 +11,7 @@ from fastapi import BackgroundTasks
 from agents.agrinet import agrinet_agent
 from agents.doctor import doctor_agent
 from agents.moderation import doctor_moderation_agent, moderation_agent
-from app import llm_core
+from app import llm_core, log_context, metrics
 from app.llm_core import Step as _LlmStep
 from helpers.utils import get_logger
 from app.utils import (
@@ -367,7 +367,7 @@ async def _pretranslate_query(
         return query, processing_lang
 
     pretrans_info = execution.info(_LlmStep.PRE_TRANSLATION)
-    logger.info(
+    logger.debug(
         "request_id=%s variant=%s pretranslating %s->en with %s/%s",
         request_id,
         execution.profile_name,
@@ -381,18 +381,16 @@ async def _pretranslate_query(
             lambda tier: pretranslate_with_tier(tier, text=query, source_lang=source_lang),
         )
     except Exception as e:
-        logger.error(
-            "request_id=%s pretranslation_success=False source_lang=%s error=%s",
-            request_id,
+        # The query goes on untranslated: degraded, not failed.
+        logger.warning(
+            "pretranslation failed source_lang=%s error=%s",
             source_lang,
-            e,
+            type(e).__name__,
+            extra={"event": "pretranslation_failed", "step": "pre_translation", "error_type": type(e).__name__},
         )
         return query, target_lang
-    logger.info(
-        "request_id=%s pretranslation_success=True source_preview=%s translated_preview=%s",
-        request_id,
-        query[:80],
-        translated[:80],
+    logger.debug(
+        "pretranslation_success=True source_chars=%s translated_chars=%s", len(query), len(translated)
     )
     return translated, "en"
 
@@ -424,14 +422,17 @@ async def _load_farmer_context(
     try:
         bundle = await get_farmer_context_bundle_by_mobile(user_info["phone"])
     except Exception as e:
-        logger.warning(f"request_id={request_id} farmer_context_fetch_failed={e}")
-        logger.info("request_id=%s farmer_profile_status=unavailable", request_id)
+        logger.warning(
+            "farmer context fetch failed: %s", e,
+            extra={"event": "farmer_context_fetch_failed", "step": "farmer_context", "error_type": type(e).__name__},
+        )
+        logger.debug("request_id=%s farmer_profile_status=unavailable", request_id)
         return FarmerContextBundle(markdown=""), "unavailable"
     status = "found" if bundle.found else "not_found"
-    logger.info(f"request_id={request_id} farmer_context_length={len(bundle.markdown)}")
-    logger.info("request_id=%s farmer_unions=%s", request_id, bundle.unions)
-    logger.info("request_id=%s farmer_district=%s", request_id, bundle.location.get("district"))
-    logger.info("request_id=%s farmer_profile_status=%s", request_id, status)
+    logger.debug(f"request_id={request_id} farmer_context_length={len(bundle.markdown)}")
+    logger.debug("request_id=%s farmer_unions=%s", request_id, bundle.unions)
+    logger.debug("request_id=%s farmer_district=%s", request_id, bundle.location.get("district"))
+    logger.debug("request_id=%s farmer_profile_status=%s", request_id, status)
     return bundle, status
 
 
@@ -493,7 +494,7 @@ async def _write_short_circuit_history(history, decision, key: str, request_id: 
     if decision.history_pair is None:
         return
     messages = [*history, *decision.history_pair]
-    logger.info(
+    logger.debug(
         "request_id=%s updating_history_%s_path=True total_messages=%s",
         request_id,
         decision.label,
@@ -649,7 +650,11 @@ async def _stream_to_client(
                 delivered.append(translated_chunk)
                 yield translated_chunk
         except Exception as e:
-            logger.error(f"{label} translation failed, falling back to English: {e}")
+            logger.warning(
+                "%s translation failed, falling back to English: %s", label, type(e).__name__,
+                extra={"event": "translation_failed_english_fallback", "step": "post_translation",
+                       "error_type": type(e).__name__},
+            )
             step.failed(e)
             output_chunks.append(text)
             delivered.append(text)
@@ -1022,7 +1027,7 @@ async def _identity_classifier(turn: Turn) -> ClassifierResult | None:
         if turn.persona == "doctor"
         else build_identity_profile_table(turn.source_lang, turn.target_lang, turn.query)
     )
-    logger.info("request_id=%s identity_short_circuit=True", turn.session_id)
+    logger.debug("request_id=%s identity_short_circuit=True", turn.session_id)
     return ClassifierResult(
         canned_text=response,
         label="identity",
@@ -1085,7 +1090,6 @@ async def _chat_agent_input(
         )
 
     message_pairs = "\n\n".join(format_message_pairs(history, 3))
-    logger.info(f"Message pairs: {message_pairs}")
     if message_pairs:
         last_response = f"**Conversation**\n\n{message_pairs}\n\n---\n\n"
     else:
@@ -1125,7 +1129,7 @@ async def _chat_agent_input(
                 user_message,
             )
             moderation_data = moderation_run.output
-            logger.info(
+            logger.debug(
                 "request_id=%s moderation_category=%s moderation_action=%s",
                 request_id,
                 moderation_data.category,
@@ -1146,7 +1150,7 @@ async def _chat_agent_input(
                 )
             # Generate suggestions after moderation passes
             if moderation_data.category == "valid_agricultural" and persona == "farmer":
-                logger.info(f"Triggering suggestions generation for session {session_id}")
+                logger.debug(f"Triggering suggestions generation for session {session_id}")
                 try:
                     suggestions_cache_key = f"suggestions_{session_id}_{target_lang}"
                     status_key = f"{suggestions_cache_key}:pending"
@@ -1158,16 +1162,19 @@ async def _chat_agent_input(
                     scheduler.schedule(
                         create_suggestions, session_id, target_lang, execution, turn_root
                     )
-                    logger.info("Successfully added suggestions task")
                 except Exception as e:
-                    logger.error(f"Error adding suggestions task: {str(e)}")
+                    logger.warning(
+                        "Error adding suggestions task: %s", type(e).__name__,
+                        extra={"event": "suggestions_schedule_failed", "step": "suggestions",
+                               "error_type": type(e).__name__},
+                    )
             elif moderation_data.category != "valid_agricultural":
                 # Hard gate: do not run retrieval/answer agent for moderated non-agricultural requests.
                 decline_text = (moderation_data.action or "").strip() or (
                     "I can only answer agriculture and livestock related questions."
                 )
                 decline_text = await localize_system_text(decline_text)
-                logger.info(
+                logger.debug(
                     "request_id=%s moderation_blocked=True response_preview=%s",
                     request_id,
                     decline_text[:160],
@@ -1184,9 +1191,12 @@ async def _chat_agent_input(
                 )
             moderation_str = str(moderation_data)
     except Exception as e:
-        logger.error("request_id=%s moderation_error=%s", request_id, str(e))
+        logger.error(
+            "moderation failed: %s", type(e).__name__,
+            extra={"event": "moderation_failed", "step": "moderation", "error_type": type(e).__name__},
+        )
         fail_closed_message = await localize_system_text(GENERIC_UNAVAILABLE_MESSAGE_EN)
-        logger.info(
+        logger.debug(
             "request_id=%s moderation_blocked=True reason=moderation_error response_preview=%s",
             request_id,
             fail_closed_message[:160],
@@ -1226,10 +1236,9 @@ async def _chat_agent_input(
         deps.soil_health_card_context = shc_context or ""
         deps.memory_context = memory_context or ""
     user_message = deps.get_user_message()
-    logger.info(
-        "request_id=%s running_agent=True user_query=%s private_shc_context=%s memory_used=%s",
-        request_id,
-        deps.query,
+    logger.debug(
+        "running_agent=True query_chars=%s private_shc_context=%s memory_used=%s",
+        len(deps.query or ""),
         bool(deps.soil_health_card_context),
         bool(deps.memory_context),
     )
@@ -1248,7 +1257,7 @@ async def _chat_agent_input(
         include_tool_calls=False
     )
 
-    logger.info(f"Trimmed history length: {len(trimmed_history)} messages")
+    logger.debug("Trimmed history length: %s messages", len(trimmed_history))
     deps.named_species = named_species(deps.query, trimmed_history)
 
     agent_step: list = []
@@ -1436,6 +1445,52 @@ def _render_chat_emission(
     raise TypeError(f"chat adapter cannot render emission {emission!r}")
 
 
+def _log_turn_end(
+    state: log_context.TurnState, outcome: str, answered: bool, error: BaseException | None
+) -> None:
+    """Count the turn in turn_outcome_total and log a turn that did not complete.
+
+    A chat stream that dies mid-answer is still an HTTP 200, so this line and
+    the counter are where a cut, empty or failed turn shows. A reason another
+    path set (``log_context.set_turn_reason``) wins over success/empty_answer.
+    Never raises."""
+    try:
+        surface = state.surface
+        duration_ms = int((time.perf_counter() - state.started) * 1000)
+        if outcome == "cancelled":
+            metrics.record_turn_outcome(surface, "cancelled", "client_disconnect")
+            logger.warning(
+                "turn cancelled: client disconnected before the answer completed",
+                extra={"event": "turn_cancelled", "step": "turn", "outcome": "cancelled",
+                       "error_type": "client_disconnect", "duration_ms": duration_ms, "answered": answered},
+            )
+            return
+        if state.reason:
+            reason, error_type = state.reason, state.reason
+        elif outcome == "error":
+            reason = "stream_error"
+            error_type = type(error).__name__ if error is not None else "sink_failed"
+        elif outcome == "success" and not answered:
+            reason, error_type = "empty_answer", "empty_answer"
+        else:
+            metrics.record_turn_outcome(surface, "success", "")
+            return
+        metrics.record_turn_outcome(surface, "error", reason)
+        if error is not None:
+            try:  # the request middleware then skips its own line for it
+                error._amul_logged = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        logger.error(
+            "turn failed: %s", reason,
+            exc_info=(type(error), error, error.__traceback__) if error is not None else None,
+            extra={"event": "turn_failed", "step": "turn", "outcome": "error", "reason": reason,
+                   "error_type": error_type, "duration_ms": duration_ms, "answered": answered},
+        )
+    except Exception:
+        pass
+
+
 async def run_turn(
     turn: Turn,
     surface: SurfaceProfile,
@@ -1485,12 +1540,22 @@ async def run_turn(
         else _NO_TELEMETRY
     )
 
+    turn_log = log_context.begin_turn(
+        surface.surface.value,
+        session_id,
+        turn_id=turn.trace_id,
+        trace_id=turn.trace_id or getattr(turn.call, "trace_id", None),
+    )
     with telemetry.root():
         # ONE exit point for the turn. Without this, an outcome is recorded only
         # on normal completion: a client disconnect or an exception leaves the
         # trace with no output and no signal at all, which is #179's B2. It lives
         # in run_turn, not the adapter, so every surface's turn carries it.
         _turn_outcome = "error"
+        turn_error: BaseException | None = None
+        # Whether the caller got any non-blank answer text (an empty answer is a
+        # failure even when nothing raised).
+        answered = False
         background = None
         liveness = None
         prefetched = None
@@ -1505,8 +1570,6 @@ async def run_turn(
             # pipeline. They are chat's settings: a voice call isn't switched off.
             disabled_langs = surface.disabled_languages() if surface.disabled_languages else set()
             request_id = session_id
-
-            logger.info("request_id=%s user_info=%s", request_id, dict(user_info))
 
             # The pre-turn classifier chain: runs before anything is spawned, so a
             # match has nothing to cancel. First match answers the turn.
@@ -1527,6 +1590,7 @@ async def run_turn(
                 # did not anticipate is loud; every exit that DID answer has to say
                 # so on its way out.
                 _turn_outcome = short_circuit.outcome
+                answered = bool((short_circuit.canned_text or "").strip())
                 yield TextEmission(short_circuit.canned_text, raw=short_circuit.raw)
                 if short_circuit.raw_tail:
                     yield TextEmission(short_circuit.raw_tail, raw=True)
@@ -1575,6 +1639,7 @@ async def run_turn(
                     history, pretranslated, message_history_session_id, request_id, ttl_kw
                 )
                 _turn_outcome = pretranslated.outcome
+                answered = bool((pretranslated.canned_text or "").strip())
                 yield TextEmission(pretranslated.canned_text, raw=pretranslated.raw)
                 if pretranslated.raw_tail:
                     yield TextEmission(pretranslated.raw_tail, raw=True)
@@ -1614,6 +1679,7 @@ async def run_turn(
                     history, agent_input, message_history_session_id, request_id, ttl_kw
                 )
                 _turn_outcome = agent_input.outcome
+                answered = bool((agent_input.canned_text or "").strip())
                 yield TextEmission(agent_input.canned_text, raw=agent_input.raw)
                 if agent_input.raw_tail:
                     yield TextEmission(agent_input.raw_tail, raw=True)
@@ -1664,6 +1730,7 @@ async def run_turn(
                             history, gated, message_history_session_id, request_id, ttl_kw
                         )
                         _turn_outcome = gated.outcome
+                        answered = bool((gated.canned_text or "").strip())
                         yield TextEmission(gated.canned_text, raw=gated.raw)
                         if gated.raw_tail:
                             yield TextEmission(gated.raw_tail, raw=True)
@@ -1676,8 +1743,9 @@ async def run_turn(
                         liveness = None
                     # Raw: the sink has already prepared it for the surface.
                     delivered.append(_out)
+                    if _out.strip():
+                        answered = True
                     yield TextEmission(_out, raw=True)
-                logger.info(f"Streaming complete for session {session_id}")
                 if agent_input.after_run is not None:
                     agent_input.after_run(new_messages)
 
@@ -1719,7 +1787,6 @@ async def run_turn(
             if stale is not None:
                 _turn_outcome = stale
                 return
-            logger.info(f"Updating message history for session {session_id} with {len(messages)} messages")
             await update_message_history(message_history_session_id, messages, **ttl_kw)
             # A turn whose sink caught a failure (voice's trouble line) is saved
             # like any other, as voice saved it, and recorded as the sink says.
@@ -1731,10 +1798,12 @@ async def run_turn(
             # Re-raised so teardown is normal.
             _turn_outcome = "cancelled"
             raise
-        except BaseException:
+        except BaseException as exc:
             _turn_outcome = "error"
+            turn_error = exc
             raise
         finally:
+            _log_turn_end(turn_log, _turn_outcome, answered, turn_error)
             partial = "".join(delivered or ())
             if partial:
                 # Stopped mid-answer: what the caller got so far. Voice keeps its

@@ -9,6 +9,8 @@ import uuid
 from typing import Literal
 
 import httpx
+
+from app import log_context
 from pydantic_ai import RunContext
 from pydantic_ai.tools import ToolDefinition
 
@@ -80,7 +82,7 @@ async def _request(ctx, operation, **kwargs):
     timeout = getattr(ctx.deps, "memory_tool_timeout_seconds", None) or TIMEOUT
 
     async def fetch():
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
             store = MemoryStore(client, farmer)
             body = await getattr(store, operation)(**kwargs)
             if not isinstance(body, dict):

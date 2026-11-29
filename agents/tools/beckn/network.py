@@ -27,6 +27,8 @@ from typing import Any, Optional
 
 import httpx
 
+from app import log_context
+
 from agents.crop_protection import mentions_banned_pesticide
 from agents.tools.telemetry import report_tool
 from agents.tools.scheme_codes import resolve_scheme_code
@@ -96,7 +98,7 @@ async def _seeker_search_legs(
         payload["user_id"] = user_id
     if intent:
         payload["intent"] = intent
-    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s) as client:
+    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
         r = await client.post(url, json=payload)
         r.raise_for_status()
         data = r.json()
@@ -168,7 +170,7 @@ async def network_search_documents(query: str, top_k: int = 12) -> str:
         if len(lines) == top_k:
             break
     if not lines:
-        logger.info("network vet search returned no relevant items query=%s", query)
+        logger.info("network vet search returned no relevant items query_chars=%s", len(query or ""))
         report_tool("no_result", "no documents returned")
         return "No relevant documents were found on the network for this query."
     return "\n\n".join(lines)
