@@ -126,9 +126,9 @@ def test_a_completed_turn_emits_success(monkeypatch):
 
 
 def test_a_failing_turn_emits_error(monkeypatch):
+    # The farmer gets the failure reply instead of a broken stream; still an error.
     go, scored = _drive(monkeypatch, agent_raises=True)
-    with pytest.raises(RuntimeError):
-        asyncio.run(go())
+    asyncio.run(go())
     assert _outcomes(scored) == ["error"]
 
 
