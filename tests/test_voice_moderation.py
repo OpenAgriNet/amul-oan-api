@@ -303,9 +303,21 @@ class _Status(Exception):
         self.status_code = status_code
 
 
+def _litellm_400(message, error_type):
+    """A LiteLLM proxy 400 as the openai client raises it (``body`` is the error object)."""
+    import httpx
+    import openai
+
+    response = httpx.Response(400, request=httpx.Request("POST", "http://litellm/v1/chat/completions"))
+    return openai.BadRequestError(
+        f"Error code: 400 - {message}", response=response,
+        body={"message": message, "type": error_type, "param": None, "code": "400"},
+    )
+
+
 @pytest.mark.parametrize("managed, opens", [
-    # LiteLLM's answer for a key out of budget: a 400 naming the budget.
-    (_Status(400, "Budget has been exceeded! Current cost: N, Max budget: N"), True),
+    # LiteLLM's answer for a key out of budget.
+    (_litellm_400("Budget has been exceeded! Current cost: N, Max budget: N", "budget_exceeded"), True),
     # The 11-29 incident: OpenAI's project spend limit, passed on by LiteLLM as a 429.
     (_Status(429, "RateLimitError: OpenAIException - Your project has reached its configured enforced spend limit"), True),
     # Managed answered, with output the strict parser cannot read.
@@ -336,14 +348,52 @@ def test_every_attempt_decides_not_only_the_last(oss_on, monkeypatch, managed, o
 
 
 def test_failure_kinds():
+    from pydantic_ai.exceptions import ModelHTTPError
+
     from app.llm_core import outage
 
-    assert outage.failure_kind(_Status(400, "ExceededTokenBudget: Current spend for token")) == outage.OUTAGE
-    assert outage.failure_kind(_Status(400, "At most N image(s) may be provided")) == outage.OTHER
-    assert outage.failure_kind(type("UnexpectedModelBehavior", (Exception,), {})("bad")) == outage.BAD_OUTPUT
+    def kind(exc, managed=True):
+        return outage.failure_kind(exc, managed=managed)
+
+    # LiteLLM's budget error, by its structured type or exact phrase, on a managed tier.
+    assert kind(_litellm_400("Authentication Error - ExceededTokenBudget: Current spend for token: N", "budget_exceeded")) == outage.OUTAGE
+    assert kind(_litellm_400("Budget has been exceeded! Current cost: N, Max budget: N", None)) == outage.OUTAGE
+    assert kind(ModelHTTPError(400, "gpt", body={"message": "Budget has been exceeded!", "type": "budget_exceeded"})) == outage.OUTAGE
+    assert kind(_litellm_400("Budget has been exceeded!", "budget_exceeded"), managed=False) == outage.OTHER
+    # A plain 4xx is never an outage by the words in it.
+    assert kind(_litellm_400("prompt exceeds the token budget for this model", "invalid_request_error")) == outage.OTHER
+    assert kind(_Status(400, "connection to the room was refused")) == outage.OTHER
+    assert kind(_Status(404, "model not found: zoom-oom")) == outage.OTHER
+    assert kind(_Status(400, "At most N image(s) may be provided")) == outage.OTHER
+    # Status alone: 408, 429, 5xx. No status: classify.
+    assert kind(_Status(429, "enforced spend limit")) == outage.OUTAGE
+    assert kind(_Status(408, "request timeout")) == outage.OUTAGE
+    assert kind(_Status(503, "unavailable")) == outage.OUTAGE
+    assert kind(ConnectionError("refused")) == outage.OUTAGE
+    assert kind(asyncio.TimeoutError()) == outage.OUTAGE
+    assert kind(type("UnexpectedModelBehavior", (Exception,), {})("bad")) == outage.BAD_OUTPUT
     assert outage.tiers_were_down([outage.OUTAGE, outage.OTHER])
     assert not outage.tiers_were_down([outage.OUTAGE, outage.BAD_OUTPUT])
     assert not outage.tiers_were_down([outage.OTHER, outage.OTHER])
+
+
+@pytest.mark.parametrize("oss_error, managed_error, opens", [
+    # A keyword-laden 400 on the self-hosted tier, then managed out of budget: open.
+    (_Status(400, "connection refused for room"), _litellm_400("Budget has been exceeded!", "budget_exceeded"), True),
+    # Both plain 4xx, one merely mentioning a budget: closed.
+    (_Status(400, "connection refused for room"), _litellm_400("token budget too small", "invalid_request_error"), False),
+])
+def test_a_4xx_counts_by_status_and_type_not_words(oss_on, monkeypatch, oss_error, managed_error, opens):
+    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+        raise oss_error if model == "gemma" else managed_error
+
+    monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
+    monkeypatch.setattr(llm_execution.health, "record_failure", lambda *a, **k: None)
+
+    v = _check("hi", execution=_execution(fallback=True))
+    assert [a["tier"] for a in v.attempts] == ["oss", "managed"]
+    assert (v.category == "in_scope" and v.failed_open) is opens
+    assert (v.category == "unavailable" and v.failed_closed) is not opens
 
 
 def test_valid_reject_on_oss_does_not_fall_back(oss_on, monkeypatch):

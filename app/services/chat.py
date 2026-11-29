@@ -1118,7 +1118,7 @@ async def _chat_agent_input(
             attempt_failures.append(_outage.OUTAGE)
             raise
         except Exception as exc:
-            attempt_failures.append(_outage.failure_kind(exc))
+            attempt_failures.append(_outage.failure_kind(exc, managed=target.kind == "managed"))
             raise
     try:
         # The query as the agent's user message puts it, before any SHC context
