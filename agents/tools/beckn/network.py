@@ -386,8 +386,14 @@ def _fit_scheme_records(
 
     notes: list[str] = []
     q = _scheme_tokens(query)
+    # A scheme_name that is a union title (ignoring case and spaces) asks for
+    # that scheme: "Mineral Mixture 13" must not tie with "Mineral Mixture 12".
+    asked = "".join(str(query or "").lower().split())
+    exact = [r for r in union_out if asked and "".join(str(r.get("scheme_title") or "").lower().split()) == asked]
     matched: list[dict] = []
-    if q and union_out:
+    if exact:
+        matched = exact[:1]
+    elif q and union_out:
         scored = [(_token_hits(q, r.get("scheme_title")), r) for r in union_out]
         best = max(s for s, _ in scored)
         # When the central leg answered, the question was about that scheme; a
@@ -400,7 +406,7 @@ def _fit_scheme_records(
 
     if matched:
         rows = matched
-        if len(matched) < len(union_out):
+        if len(matched) < len(union_out) and not exact:
             notes.append(
                 f"Only the {len(matched)} union schemes that match the question are shown; "
                 f"the union has {len(union_out) - len(matched)} other schemes. To list them, "
@@ -429,22 +435,32 @@ def _fit_scheme_records(
             if fits(rows):
                 break
             rows = short_list(summary_chars)
-        if union_out:
-            notes.append(
-                f"This is a list of the union's {len(union_out)} schemes, not their details."
-                + (" None of their titles matched the scheme asked about." if q and not central else "")
-                + " To give the details of one, call get_union_scheme_data again with"
-                " scheme_name set to its scheme_title."
-            )
 
     dropped = 0
     while rows and not fits(rows):
         rows.pop()
         dropped += 1
-    if dropped:
+    if matched:
+        if dropped:
+            notes.append(
+                f"{dropped} more matching union schemes are not shown because the result was "
+                "too long; if the farmer wants one of those, ask which scheme they mean."
+            )
+    elif union_out:
+        listed = (
+            f"the first {len(rows)} of the union's {len(union_out)} schemes"
+            if dropped else f"the union's {len(union_out)} schemes"
+        )
         notes.append(
-            f"{dropped} more union schemes are not listed here because the result was too long; "
-            "if the farmer wants one of those, ask which scheme they mean."
+            f"This is a list of {listed}, not their details."
+            + (" None of their titles matched the scheme asked about." if q and not central else "")
+            + (
+                " The rest are not listed because the result was too long; if the farmer"
+                " wants one of those, ask which scheme they mean."
+                if dropped else ""
+            )
+            + " To give the details of one, call get_union_scheme_data again with"
+            " scheme_name set to its scheme_title."
         )
     return central + rows, notes
 

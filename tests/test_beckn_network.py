@@ -507,3 +507,32 @@ async def test_result_under_the_budget_keeps_full_descriptions():
     with patch.object(bn.httpx, "AsyncClient", return_value=fake):
         out = await bn.network_union_schemes("cattle insurance", union="banas")
     assert json.loads(out)[0]["description"] == long_desc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", ["Mineral Mixture 13", " mineral mixture13 "])
+async def test_exact_union_title_returns_only_that_scheme_in_full(asked):
+    """"Mineral Mixture 13" tied with the other "Mineral Mixture n" titles,
+    because words of 1-2 characters are ignored."""
+    union = _big_union_catalogue()
+    fake = _FakeAsyncClient(_seeker_payload("amulschemes", union))
+    with patch.object(bn.httpx, "AsyncClient", return_value=fake):
+        out = await bn.network_union_schemes(asked, union="banas")
+    assert [r["scheme_title"] for r in json.loads(out)] == ["Mineral Mixture 13"]
+    assert json.loads(out)[0]["description"] == union[13]["descriptor"]["long_desc"]
+
+
+@pytest.mark.asyncio
+async def test_cut_union_list_says_first_n_of_all():
+    """A large central record leaves room for only part of the union list; the
+    note must not say "list of the union's 50 schemes" AND "47 more"."""
+    kcc = [{"id": "kcc", "descriptor": {"name": "Kisan Credit Card", "long_desc": "KCC text. " * 1100}, "tags": []}]
+    union = _big_union_catalogue()
+    fake = _RealisticSeekerClient(union_items=union)
+    fake._match = lambda leg, q: union if leg == bn.SCHEMES_LEG else [it for it in kcc if it["id"] == q]
+    with patch.object(bn.httpx, "AsyncClient", return_value=fake):
+        out = await bn.network_union_schemes("Kisan Credit Card", union="banas")
+    shown = len(json.loads(out.split("\n\nNOTE: ")[0])) - 1
+    assert 0 < shown < 50
+    assert f"the first {shown} of the union's 50 schemes" in out
+    assert "more union schemes" not in out
