@@ -97,7 +97,6 @@ SCHEME_OCR_LAYOUT_PROMPT = (
     "* Make sure the text is accurate and easy for a human to read and interpret.  Reading "
     "order should be correct and natural."
 )
-_redis_client = None
 
 
 class SchemeIngestionError(Exception):
@@ -464,41 +463,10 @@ def get_sources_for_union(union_name: str) -> tuple[SchemeSource, ...]:
 
 
 async def get_redis_client():
-    global _redis_client
-    if _redis_client is not None:
-        logger.info("Reusing existing Redis client for scheme ingestion")
-        return _redis_client
+    # The process-wide client: one pool per worker, not one per module.
+    from app.core.cache import redis_client
 
-    try:
-        import redis.asyncio as redis
-    except ModuleNotFoundError as exc:
-        logger.exception("Redis dependency is unavailable for scheme ingestion")
-        raise SchemeDependencyError("redis is not installed") from exc
-
-    logger.info(
-        "Creating Redis client for scheme ingestion host=%s port=%s db=%s prefix=%s",
-        settings.redis_host,
-        settings.redis_port,
-        settings.redis_db,
-        settings.redis_key_prefix,
-    )
-    try:
-        _redis_client = redis.Redis(
-            host=settings.redis_host,
-            port=settings.redis_port,
-            db=settings.redis_db,
-            username=settings.redis_username,
-            password=settings.redis_password,
-            decode_responses=True,
-            socket_connect_timeout=settings.redis_socket_connect_timeout,
-            socket_timeout=settings.redis_socket_timeout,
-            retry_on_timeout=settings.redis_retry_on_timeout,
-            max_connections=settings.redis_max_connections,
-        )
-    except Exception as exc:
-        logger.exception("Failed to initialize Redis client for scheme ingestion")
-        raise SchemeCacheError("failed to initialize Redis client") from exc
-    return _redis_client
+    return redis_client
 
 
 async def cache_source_records(source_key: str, records: list[dict[str, Any]], redis_client=None) -> None:

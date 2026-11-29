@@ -313,7 +313,10 @@ def test_a_madhur_farmer_hears_the_schemes_chat_ingested(monkeypatch):
     asyncio.run(chat_ingestion.cache_source_records(
         chat_ingestion.MADHUR_SOURCE.cache_key, [record], redis_client=redis,
     ))
-    monkeypatch.setattr(voice_ingestion, "_redis_client", redis)
+    async def _client():
+        return redis
+
+    monkeypatch.setattr(voice_ingestion, "get_redis_client", _client)
     sentinel = object()
 
     summary = asyncio.run(voice_farmer._build_union_scheme_summary(["madhur dairy"]))

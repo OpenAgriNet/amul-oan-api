@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -22,6 +24,8 @@ logger = get_logger(__name__)
 _CACHE_NAMESPACE = "agent-tool-response-v1"
 _CACHE_VERSION = 1
 T = TypeVar("T")
+# Entries read ahead by prefetched(): cache key -> raw cached value (None = miss).
+_prefetched: ContextVar[dict[str, Any] | None] = ContextVar("agent_response_prefetched", default=None)
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,28 @@ async def _discard_invalid_entry(key: str) -> None:
         logger.warning("Agent response cache cleanup failed for %s: %s", key, exc)
 
 
+@asynccontextmanager
+async def prefetched(entries: Iterable[tuple[ResponseCachePolicy, Mapping[str, object]]]) -> AsyncIterator[None]:
+    """Read many entries in one MGET for the get_or_load calls made inside the block.
+
+    A per-item asyncio.gather of get_or_load otherwise sends all its GETs at once,
+    each on its own pooled Redis connection. Inside the block a prefetched key is
+    served from memory (once); misses and other keys behave as before.
+    """
+    keys = list(dict.fromkeys(_cache_key(policy, identity) for policy, identity in entries))
+    store: dict[str, Any] = {}
+    if keys:
+        try:
+            store = dict(zip(keys, await cache.multi_get(keys, namespace=_CACHE_NAMESPACE)))
+        except Exception as exc:
+            logger.warning("Agent response cache prefetch failed: %s", exc)
+    token = _prefetched.set(store)
+    try:
+        yield
+    finally:
+        _prefetched.reset(token)
+
+
 async def get_or_load(
     *,
     policy: ResponseCachePolicy,
@@ -95,8 +121,12 @@ async def get_or_load(
     """
     key = _cache_key(policy, identity)
     if not force_refresh:
+        store = _prefetched.get()
         try:
-            cached = await cache.get(key, namespace=_CACHE_NAMESPACE)
+            if store is not None and key in store:
+                cached = store.pop(key)
+            else:
+                cached = await cache.get(key, namespace=_CACHE_NAMESPACE)
         except Exception as exc:
             logger.warning("Agent response cache read failed for %s: %s", policy.name, exc)
         else:
