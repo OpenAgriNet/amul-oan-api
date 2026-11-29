@@ -425,8 +425,10 @@ def observe_request(scope: dict, status: int, seconds: float) -> None:
 
 
 class RequestMetricsMiddleware:
-    """Pure ASGI (streaming-safe): times each HTTP request to the end of its body.
-    A request that raises before a response started counts as 5xx."""
+    """Pure ASGI (streaming-safe): times each HTTP request to the last byte of its
+    body, so BackgroundTasks that run after the response are not counted. A request
+    that raises or never sends a body is recorded when the app returns (5xx if no
+    response started)."""
 
     def __init__(self, app):
         self.app = app
@@ -437,17 +439,24 @@ class RequestMetricsMiddleware:
             return
         start = time.perf_counter()
         status = 500
+        recorded = False
 
         async def _send(message):
-            nonlocal status
-            if message.get("type") == "http.response.start":
+            nonlocal status, recorded
+            kind = message.get("type")
+            if kind == "http.response.start":
                 status = message.get("status", 500)
             await send(message)
+            if kind == "http.response.body" and not message.get("more_body", False) and not recorded:
+                recorded = True
+                observe_request(scope, status, time.perf_counter() - start)
 
         try:
             await self.app(scope, receive, _send)
         finally:
-            observe_request(scope, status, time.perf_counter() - start)
+            if not recorded:
+                recorded = True
+                observe_request(scope, status, time.perf_counter() - start)
 
 
 # ── exposition ────────────────────────────────────────────────────────────────
