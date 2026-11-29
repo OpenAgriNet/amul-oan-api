@@ -23,6 +23,7 @@ import random
 import time
 
 import anyio
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property
@@ -505,6 +506,17 @@ async def execute_with_fallback(
             health.release_probe(_tier.endpoint)
 
 
+#: Running ``_attempt_events`` drain tasks; see its docstring.
+_DRAINS: set[asyncio.Task] = set()
+
+
+async def _aclose(iterator: Any) -> None:
+    """Close an async iterator now, in this task, if it can be closed."""
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is not None:
+        await aclose()
+
+
 async def _attempt_events(
     attempt: ExecutionTarget,
     source: AsyncIterator[Any],
@@ -530,22 +542,38 @@ async def _attempt_events(
 
     The event is returned unchanged, including ``AGENT_ACTIVITY``. The common
     walker owns commit state and decides whether an event is externally visible.
+
+    ``_drain`` closes ``source`` itself, in its own task, however it ends. A
+    cancel usually lands while it waits on ``queue.put`` (the model is faster
+    than the caller), and ``async for`` does not close the iterator it leaves.
+    ``source`` was then left suspended with its HTTP response open, for the
+    garbage collector to close in another task, which fails inside pydantic-ai
+    (cancel scope and context token errors): the response was never closed and
+    its pooled connection stayed checked out for the life of the process.
+    ``_DRAINS`` keeps the task reachable, so a caller that drops this generator
+    unclosed cannot send ``source`` to the collector with it; collecting this
+    generator cancels the task, which then closes ``source`` itself.
     """
     queue: asyncio.Queue = asyncio.Queue(maxsize=1)
     _CHUNK, _END, _ERR = 0, 1, 2
 
     async def _drain() -> None:
+        items = aiter(source)
         try:
-            async for item in source:
+            async for item in items:
                 await queue.put((_CHUNK, item))
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # forward pre-/mid-stream failures to the consumer
             await queue.put((_ERR, exc))
             return
+        finally:
+            await _aclose(items)
         await queue.put((_END, None))
 
     task = asyncio.create_task(_drain())
+    _DRAINS.add(task)
+    task.add_done_callback(_DRAINS.discard)
     try:
         deadline = attempt.ttft if attempt.ttft is not None else attempt.timeout
         try:
@@ -567,7 +595,7 @@ async def _attempt_events(
             kind, val = await queue.get()
     finally:
         # Single-task teardown: cancelling _drain unwinds run_stream's scope in its
-        # OWN task (incl. agen.aclose via the async-for cleanup). The consumer never
+        # OWN task (its finally closes ``source`` there). The consumer never
         # entered an anyio scope, so an outer aclose (disconnect) is safe.
         if not task.done():
             task.cancel()
@@ -575,6 +603,8 @@ async def _attempt_events(
             await task
         except BaseException:
             pass
+
+
 async def stream_with_fallback(
     *,
     step: Step,
@@ -615,12 +645,15 @@ async def stream_with_fallback(
                 try:
                     if sem is not None:
                         acquired = await _acquire_managed_slot(sem)
-                    async for chunk in _attempt_events(attempt, make_stream(attempt)):
-                        if not committed:
-                            _record_committed(step, attempt, trace_state)
-                        committed = True
-                        if chunk is not AGENT_ACTIVITY:
-                            yield chunk
+                    # aclosing: a caller that closes this stream closes the attempt
+                    # now, which cancels its drain task and so closes the response.
+                    async with aclosing(_attempt_events(attempt, make_stream(attempt))) as events:
+                        async for chunk in events:
+                            if not committed:
+                                _record_committed(step, attempt, trace_state)
+                            committed = True
+                            if chunk is not AGENT_ACTIVITY:
+                                yield chunk
                     # Clean stream finish resets the breaker for this endpoint (P2).
                     health.record_success(attempt.endpoint)
                     _record_served(step, attempt, i, trace_state)
@@ -847,23 +880,28 @@ class ExecutionContext:
         if not self.config.fallback_enabled:
             target = self._target(step, self._step_plan(step).tiers[0])
             committed = False
-            async for chunk in make_stream(target):
-                if not committed:
-                    committed = True
-                    _record_committed(step, target, self._trace_state)
-                if chunk is not AGENT_ACTIVITY:
-                    yield chunk
+            chunks = aiter(make_stream(target))
+            try:
+                async for chunk in chunks:
+                    if not committed:
+                        committed = True
+                        _record_committed(step, target, self._trace_state)
+                    if chunk is not AGENT_ACTIVITY:
+                        yield chunk
+            finally:
+                await _aclose(chunks)
             self._record_direct_success(step, target)
             return
-        async for chunk in stream_with_fallback(
+        async with aclosing(stream_with_fallback(
             step=step,
             session_id=self.session_id[:200],
             make_stream=make_stream,
             chain=await self._chain(step),
             trace_state=self._trace_state,
             surface=self.surface,
-        ):
-            yield chunk
+        )) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     async def stream(
         self,
@@ -916,8 +954,9 @@ class ExecutionContext:
                 strip_thinking_from_messages(result_messages)
                 new_messages.extend(result_messages)
 
-        async for chunk in self.stream_adapter(Step.AGENT, raw):
-            yield chunk
+        async with aclosing(self.stream_adapter(Step.AGENT, raw)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
 
 async def context(session_id: str, surface: str = "chat") -> ExecutionContext:
