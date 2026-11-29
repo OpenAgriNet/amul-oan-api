@@ -88,3 +88,50 @@ def test_a_real_turn_is_counted_once_and_an_empty_one_as_a_failure(monkeypatch):
     _drive(monkeypatch, source_lang="en", target_lang="en")
     _drive(monkeypatch, agent_text="", source_lang="en", target_lang="en")
     assert counted == [("chat", "success", ""), ("chat", "error", "empty_answer")]
+
+
+def test_an_unsafe_session_id_never_fails_the_outbound_call():
+    import asyncio
+
+    import httpx
+
+    sent = []
+    transport = httpx.MockTransport(lambda request: sent.append(dict(request.headers)) or httpx.Response(200))
+
+    async def call():
+        async with httpx.AsyncClient(transport=transport, event_hooks={"request": [log_context.httpx_request_hook]}) as c:
+            return (await c.get("http://memory.test/x")).status_code
+
+    for session_id in (" abc", "abc ", "abc\n", "ગાય", "a" * 200):
+        log_context.start_request("req-1")
+        log_context.begin_turn("chat", session_id, turn_id="turn-1")
+        assert asyncio.run(call()) == 200
+        assert "x-session-id" not in sent[-1]
+        assert sent[-1]["x-request-id"] == "req-1" and sent[-1]["x-turn-id"] == "turn-1"
+
+
+def test_a_long_message_keeps_the_line_that_names_the_exception():
+    tail = "ValueError: the reason the pod will not start"
+    line = _line(logging.ERROR, "Traceback (most recent call last):\n" + "  frame\n" * 20000 + tail)
+    assert line["msg"].endswith(tail) and len(line["msg"]) < 2200
+
+
+def test_a_moderation_fail_closed_turn_is_counted_as_moderation_failed(monkeypatch):
+    from tests.test_chat_turn_contract import _drive, patch_turn
+
+    counted = []
+    monkeypatch.setattr(metrics, "record_turn_outcome", lambda *a: counted.append(a))
+    real_patch = patch_turn
+
+    def _patch(mp, **kw):
+        seen = real_patch(mp, **kw)
+
+        async def _fail(*_a, **_k):
+            raise TimeoutError("moderation tier down")
+
+        mp.setattr(chat_service.moderation_agent, "run", _fail)
+        return seen
+
+    monkeypatch.setattr("tests.test_chat_turn_contract.patch_turn", _patch)
+    _drive(monkeypatch, source_lang="en", target_lang="en")
+    assert counted == [("chat", "error", "moderation_failed")]

@@ -113,21 +113,24 @@ def snapshot() -> dict:
 def outbound_headers() -> dict[str, str]:
     """``X-Request-ID`` (+ ``X-Turn-ID`` / ``X-Session-ID`` inside a turn) for an
     outbound HTTP call. Empty outside a request."""
-    headers: dict[str, str] = {}
-    rid = _request_id.get()
-    if rid:
-        headers["X-Request-ID"] = rid
     state = _turn.get()
-    if state is not None:
-        headers["X-Turn-ID"] = state.turn_id
-        if state.session_id:
-            headers["X-Session-ID"] = str(state.session_id)
-    return headers
+    candidates = {
+        "X-Request-ID": _request_id.get(),
+        "X-Turn-ID": state.turn_id if state is not None else None,
+        "X-Session-ID": state.session_id if state is not None else None,
+    }
+    # The session id is the client's: a value that is not a plain token (spaces,
+    # newlines, non-ASCII) would make httpx refuse the whole call, so it is left off.
+    return {k: str(v) for k, v in candidates.items() if v and _SAFE_ID.fullmatch(str(v))}
 
 
 async def httpx_request_hook(request) -> None:
     """httpx ``event_hooks={"request": [...]}`` hook: stamp the ids on the call,
-    keeping any the caller set itself."""
-    for key, value in outbound_headers().items():
-        if key not in request.headers:
-            request.headers[key] = value
+    keeping any the caller set itself. Never raises: an id header must not
+    fail the call it rides on."""
+    try:
+        for key, value in outbound_headers().items():
+            if key not in request.headers:
+                request.headers[key] = value
+    except Exception:
+        pass

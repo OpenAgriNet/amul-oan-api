@@ -87,16 +87,25 @@ _MAX_MSG = 2000
 _MAX_STACK = 8000
 
 
+def _clip(text: str, limit: int = _MAX_MSG) -> str:
+    """Head and tail of a long text (a traceback logged as a message names its
+    exception on the last line), clipped BEFORE masking, which is per-char work."""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]} ...[{len(text) - limit} chars]... {text[-half:]}"
+
+
 def _clean(value: Any) -> Any:
     if isinstance(value, str):
-        return mask(value)[:_MAX_MSG]
+        return mask(_clip(value))
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     if isinstance(value, (list, tuple)):
         return [_clean(v) for v in value[:50]]
     if isinstance(value, dict):
         return {str(k): _clean(v) for k, v in list(value.items())[:50]}
-    return mask(str(value))[:_MAX_MSG]
+    return mask(_clip(str(value)))
 
 
 class JsonFormatter(logging.Formatter):
@@ -120,7 +129,7 @@ class JsonFormatter(logging.Formatter):
             "service": SERVICE,
             "env": self.env,
             "event": extra.pop("event", None) or event_name(template),
-            "msg": mask(record.getMessage())[:_MAX_MSG],
+            "msg": mask(_clip(record.getMessage())),
             "logger": record.name,
             "request_id": ctx["request_id"],
             "session_id": extra.pop("session_id", None) or ctx["session_id"],
@@ -144,9 +153,9 @@ class JsonFormatter(logging.Formatter):
             out.setdefault(key, _clean(value))
         if record.exc_info and record.exc_info[0] is not None:
             stack = "".join(traceback.format_exception(*record.exc_info))
-            out["stack"] = mask(stack)[-_MAX_STACK:]
+            out["stack"] = mask(stack[-_MAX_STACK:])
         elif record.stack_info:
-            out["stack"] = mask(record.stack_info)[-_MAX_STACK:]
+            out["stack"] = mask(record.stack_info[-_MAX_STACK:])
         return out
 
     def format(self, record: logging.LogRecord) -> str:

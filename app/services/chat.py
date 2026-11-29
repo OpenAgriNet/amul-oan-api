@@ -1205,6 +1205,7 @@ async def _chat_agent_input(
         # got a placeholder instead of an answer, and that belongs in the
         # error rate. The trace output is still recorded so the export shows
         # what the farmer actually saw rather than a blank row.
+        log_context.set_turn_reason("moderation_failed")
         return ClassifierResult(canned_text=fail_closed_message, label="fail-closed", outcome="error")
 
     farmer_context = (
@@ -1775,6 +1776,14 @@ async def run_turn(
                     _turn_outcome = stale
                     return
                 telemetry.record_output(closing, "closing")
+                # A closing that says something (the heat-alert booking line) is an
+                # answer; the bare hang-up token is not.
+                from app.voice.classifiers import TELEPHONY_TERMINATE_CALL_TOKEN
+
+                spoken = closing
+                for token in set(TELEPHONY_TERMINATE_CALL_TOKEN.values()):
+                    spoken = spoken.replace(token, "")
+                answered = answered or bool(spoken.strip())
                 yield TextEmission(closing, raw=True)
 
             # Post-processing happens AFTER streaming is complete
