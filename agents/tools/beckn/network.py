@@ -166,7 +166,15 @@ async def network_search_documents(query: str, top_k: int = 12) -> str:
         text = d.get("long_desc") or d.get("short_desc") or d.get("name", "")
         src = tags.get("source", "")
         lines.append(f"{i}. {d.get('name', 'Document')}\n{text}" + (f"\n(source: {src})" if src else ""))
-    return "\n\n".join(lines)
+    rendered = "\n\n".join(lines)
+    try:
+        from agents.tools.beckn.retrieval_audit import emit_retrieval_link
+
+        emit_retrieval_link(query, result, items, rendered)
+    except Exception:
+        # Audit failures must never change a successful farmer-facing result.
+        pass
+    return rendered
 
 
 async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
