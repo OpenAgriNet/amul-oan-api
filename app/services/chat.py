@@ -14,7 +14,7 @@ from agents.moderation import doctor_moderation_agent, moderation_agent
 from app import llm_core, log_context, metrics
 from app.llm_core import Step as _LlmStep
 from app.llm_core import runtime
-from app.llm_core.execution import BREAKER_EVIDENCE as _LLM_INFRA_FAILURES, classify as _llm_classify
+from app.llm_core import outage as _outage
 from helpers.utils import get_logger
 from app.utils import (
     history_ttl,
@@ -1057,7 +1057,7 @@ async def _chat_agent_input(
 
     Runs moderation before the agent starts: a query it rejects is declined.
     One it cannot check because its tiers are down (timeout, connection, 5xx,
-    429, OOM) goes on to the agent without a verdict; output it cannot parse,
+    429, OOM, budget) goes on to the agent without a verdict; output it cannot parse,
     an unknown error, or the chat pipeline file's ``moderation_fail_open:
     false`` gets the fail-closed line instead. A valid farmer query also
     schedules its suggestions. Moderation reads only the query, so it does
@@ -1104,6 +1104,22 @@ async def _chat_agent_input(
     # fail open; one after it (e.g. localizing a decline) never lets a rejected
     # query through.
     moderation_data = None
+    # How each tier attempt failed (app.llm_core.outage): the fail-open decision
+    # reads them all, since the last error alone can hide an outage before it.
+    attempt_failures: list[str] = []
+
+    async def _moderate(target):
+        try:
+            return await active_moderation_agent.run(user_message, model=target.handle)
+        except asyncio.CancelledError:
+            # The walker's tier deadline cancels the attempt (it then raises
+            # TimeoutError). A caller hang-up cancels the whole turn instead, and
+            # then nothing reads this.
+            attempt_failures.append(_outage.OUTAGE)
+            raise
+        except Exception as exc:
+            attempt_failures.append(_outage.failure_kind(exc))
+            raise
     try:
         # The query as the agent's user message puts it, before any SHC context
         # is added: what moderation has always been given. Nothing in it comes
@@ -1132,11 +1148,7 @@ async def _chat_agent_input(
             else nullcontext()
         )
         with _mod_obs_ctx as mod_obs:
-            moderation_run = await execution.run(
-                _LlmStep.MODERATION,
-                active_moderation_agent,
-                user_message,
-            )
+            moderation_run = await execution.run_adapter(_LlmStep.MODERATION, _moderate)
             moderation_data = moderation_run.output
             logger.debug(
                 "request_id=%s moderation_category=%s moderation_action=%s",
@@ -1202,11 +1214,12 @@ async def _chat_agent_input(
     except Exception as e:
         if (
             moderation_data is None
-            and _llm_classify(e) in _LLM_INFRA_FAILURES
+            and _outage.tiers_were_down(attempt_failures)
             and runtime.surface_setting("chat", "moderation_fail_open", True)
         ):
-            # Moderation's tiers were down (timeout, connection, 5xx, 429 or a spend
-            # limit, OOM). Refusing here turned each such turn into "unavailable";
+            # Moderation's tiers were down: an attempt failed on a timeout,
+            # connection, 5xx, 429, OOM or an exhausted budget, and none on bad
+            # output. Refusing here turned each such turn into "unavailable";
             # the agent's own prompt keeps it to the helpline's topics, so the turn
             # goes on without a verdict. Output moderation could not parse and
             # unknown errors still fail closed below: a reply that breaks the
