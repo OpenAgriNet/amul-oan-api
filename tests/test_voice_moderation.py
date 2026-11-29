@@ -250,7 +250,27 @@ def test_oss_failure_falls_back_to_managed(oss_on, monkeypatch):
     assert len(oss_on) == 1 and oss_on[0].fell_back is True
 
 
-def test_both_tiers_fail_fails_closed(oss_on, monkeypatch):
+def test_both_tiers_fail_fails_open(oss_on, monkeypatch):
+    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
+
+    v = _check("hi", execution=_execution(fallback=True))
+    assert v.category == "in_scope" and not v.rejected and v.failed_open
+    assert v.actual_tier == "failed"
+    assert [a["status"] for a in v.attempts] == ["error", "error"]
+
+
+def test_both_tiers_fail_fails_closed_when_fail_open_is_off(oss_on, monkeypatch):
+    from app.llm_core import runtime
+
+    real = runtime.surface_setting
+    monkeypatch.setattr(
+        runtime, "surface_setting",
+        lambda surface, name, fallback: False if name == "moderation_fail_open" else real(surface, name, fallback),
+    )
+
     async def fake_create(client, model, text, source_lang, recent_history_text=""):
         raise ConnectionError("down")
 
@@ -264,6 +284,66 @@ def test_both_tiers_fail_fails_closed(oss_on, monkeypatch):
     assert v.attempts and len(v.attempts) == 2
     assert v.attempts[0]["status"] == "error"
     assert v.attempts[1]["status"] == "error"
+
+
+def test_a_reply_with_no_choices_on_every_tier_fails_closed(oss_on, monkeypatch):
+    """Not clearly the tiers being down, so not a reason to let the call through."""
+    async def no_choices(client, model, text, source_lang, recent_history_text=""):
+        return SimpleNamespace(choices=[])
+
+    monkeypatch.setattr(mod, "_create_moderation_response", no_choices)
+
+    v = _check("hi", execution=_execution(fallback=True))
+    assert v.category == "unavailable" and v.rejected and v.failed_closed
+
+
+class _Status(Exception):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize("managed, opens", [
+    # LiteLLM's answer for a key out of budget: a 400 naming the budget.
+    (_Status(400, "Budget has been exceeded! Current cost: N, Max budget: N"), True),
+    # The 11-29 incident: OpenAI's project spend limit, passed on by LiteLLM as a 429.
+    (_Status(429, "RateLimitError: OpenAIException - Your project has reached its configured enforced spend limit"), True),
+    # Managed answered, with output the strict parser cannot read.
+    ("garbage", False),
+    # Not clearly an outage by itself, but the first tier timed out.
+    (IndexError("list index out of range"), True),
+])
+def test_every_attempt_decides_not_only_the_last(oss_on, monkeypatch, managed, opens):
+    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+        if model == "gemma":
+            raise asyncio.TimeoutError()
+        if isinstance(managed, Exception):
+            raise managed
+        return _resp(managed)
+
+    monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
+    # Keep the timeouts here from tripping the breaker for later tests, and the
+    # 429's one bounded retry instant.
+    monkeypatch.setattr(llm_execution.health, "record_failure", lambda *a, **k: None)
+    monkeypatch.setattr(llm_execution, "_retry_after_seconds", lambda exc: 0)
+
+    v = _check("hi", execution=_execution(fallback=True))
+    assert v.attempts[0]["tier"] == "oss" and v.attempts[-1]["tier"] == "managed"
+    if opens:
+        assert v.category == "in_scope" and v.failed_open
+    else:
+        assert v.category == "unavailable" and v.rejected and v.failed_closed
+
+
+def test_failure_kinds():
+    from app.llm_core import outage
+
+    assert outage.failure_kind(_Status(400, "ExceededTokenBudget: Current spend for token")) == outage.OUTAGE
+    assert outage.failure_kind(_Status(400, "At most N image(s) may be provided")) == outage.OTHER
+    assert outage.failure_kind(type("UnexpectedModelBehavior", (Exception,), {})("bad")) == outage.BAD_OUTPUT
+    assert outage.tiers_were_down([outage.OUTAGE, outage.OTHER])
+    assert not outage.tiers_were_down([outage.OUTAGE, outage.BAD_OUTPUT])
+    assert not outage.tiers_were_down([outage.OTHER, outage.OTHER])
 
 
 def test_valid_reject_on_oss_does_not_fall_back(oss_on, monkeypatch):
@@ -321,7 +401,7 @@ def test_a_primary_that_cannot_be_built_degrades_to_managed(monkeypatch):
 
     assert v.requested_tier == "managed"
     assert [a["tier"] for a in v.attempts] == ["managed"]
-    assert v.category == "unavailable" and v.failed_closed
+    assert v.category == "in_scope" and v.failed_open
 
 
 # ── the real clients ────────────────────────────────────────────────────────

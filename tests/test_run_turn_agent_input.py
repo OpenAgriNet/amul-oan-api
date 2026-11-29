@@ -334,6 +334,8 @@ def _chat_agent_input(turn, *, translate_to="gu", scheduler=None):
 
 def _moderation(monkeypatch, *, category="valid_agricultural", action="allow", fails=False):
     async def _moderate(user_message, model=None):
+        if isinstance(fails, BaseException):
+            raise fails
         if fails:
             raise RuntimeError("moderation down")
         return SimpleNamespace(output=SimpleNamespace(category=category, action=action))
@@ -384,14 +386,105 @@ def test_a_rejected_query_is_declined_as_moderation_rejected(monkeypatch):
     assert declined.history_pair is None
 
 
-def test_a_failed_moderation_gets_the_fail_closed_line_as_an_error(monkeypatch):
+class _RateLimited(Exception):
+    status_code = 429
+
+
+@pytest.mark.parametrize("down", [TimeoutError("tier timed out"), ConnectionError("refused"), _RateLimited("spend cap")])
+def test_moderation_tiers_down_goes_on_to_the_agent_and_can_book(monkeypatch, down):
     patch_turn(monkeypatch)
-    _moderation(monkeypatch, fails=True)
+    _moderation(monkeypatch, fails=down)
+
+    built = _chat_agent_input(_turn())
+
+    assert isinstance(built, AgentInput)
+    assert built.deps.moderation_str is None
+    assert asyncio.run(built.deps.ensure_in_scope()) is True
+
+
+class UnexpectedModelBehavior(Exception):
+    """Named as pydantic-ai's: output that failed validation on every retry."""
+
+
+@pytest.mark.parametrize("broken", [UnexpectedModelBehavior("output validation failed"), RuntimeError("?")])
+def test_unparseable_moderation_output_or_an_unknown_error_fails_closed(monkeypatch, broken):
+    patch_turn(monkeypatch)
+    _moderation(monkeypatch, fails=broken)
     monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
 
-    failed = _chat_agent_input(_turn())
+    assert _chat_agent_input(_turn()) == ClassifierResult(
+        canned_text=chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN, label="fail-closed", outcome="error"
+    )
 
-    assert failed == ClassifierResult(
+
+class _BudgetExceeded(Exception):
+    """As LiteLLM answers a key out of budget: a 400 whose message names it."""
+    status_code = 400
+
+
+@pytest.mark.parametrize("second, opens", [
+    (_BudgetExceeded("ExceededTokenBudget: Current spend for token: N; Max Budget for Token: N"), True),
+    (UnexpectedModelBehavior("output validation failed"), False),
+    # Not clearly an outage by itself, but the first tier timed out.
+    (RuntimeError("?"), True),
+])
+def test_every_attempt_decides_not_only_the_last(monkeypatch, second, opens):
+    """The self-hosted tier times out, then the managed tier fails: out of budget
+    is still an outage (open); bad output there is not (closed)."""
+    from app.llm_core import execution as llm_execution
+    from app.llm_core import runtime
+    from app.llm_core.config_model import NamedProfile, PipelineConfig, Provider, Step, StepConfig, Tier
+
+    patch_turn(monkeypatch)
+    monkeypatch.setattr(llm_execution, "emit", lambda event: None)
+    monkeypatch.setattr(llm_execution.health, "record_failure", lambda *a, **k: None)
+    monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
+    failures = iter([TimeoutError("oss tier timed out"), second])
+
+    async def _moderate(user_message, model=None):
+        raise next(failures)
+
+    monkeypatch.setattr(chat_service.moderation_agent, "run", _moderate)
+    managed = Tier(provider=Provider.OPENAI, model="gpt")
+    config = runtime.normalize_config(PipelineConfig(
+        profiles=[NamedProfile(name="oss", weight=100, steps={
+            Step.MODERATION: StepConfig(tiers=[Tier(provider=Provider.VLLM, model="gemma", endpoint="http://oss:8020/v1"), managed]),
+            Step.AGENT: StepConfig(tiers=[managed]),
+        })],
+        fallback_enabled=True,
+    ))
+    turn = _turn()
+
+    async def _go():
+        return await chat_service._chat_agent_input(
+            turn,
+            Pretranslated(query="How much water?", lang="gu"),
+            execution=llm_core.ExecutionContext(session_id="s", config=config, profile_name="oss"),
+            scheduler=_Scheduler(),
+            translate_to="gu",
+        )
+
+    built = asyncio.run(_go())
+
+    assert next(failures, None) is None, "both tiers were tried"
+    assert isinstance(built, AgentInput) is opens
+    if not opens:
+        assert built.label == "fail-closed"
+
+
+def test_moderation_tiers_down_fail_closed_when_fail_open_is_off(monkeypatch):
+    from app.llm_core import runtime
+
+    real = runtime.surface_setting
+    monkeypatch.setattr(
+        runtime, "surface_setting",
+        lambda surface, name, fallback: False if name == "moderation_fail_open" else real(surface, name, fallback),
+    )
+    patch_turn(monkeypatch)
+    _moderation(monkeypatch, fails=TimeoutError("tier timed out"))
+    monkeypatch.setattr(chat_service, "_localize_system_text", _as_is)
+
+    assert _chat_agent_input(_turn()) == ClassifierResult(
         canned_text=chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN, label="fail-closed", outcome="error"
     )
 

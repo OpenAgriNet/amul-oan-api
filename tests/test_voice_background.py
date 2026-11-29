@@ -272,6 +272,16 @@ def test_a_config_without_moderation_is_declined_not_let_through(monkeypatch):
     assert "trouble processing your request" in decision.canned_text
 
 
+def test_a_moderation_that_failed_open_lets_the_turn_go_on(checks):
+    checks["moderation_result"] = ModerationVerdict(
+        category="in_scope", reason="moderation unavailable: TimeoutError", failed_open=True
+    )
+
+    decision, _ = _gate(_turn())
+
+    assert decision is None
+
+
 def test_five_non_meaningful_turns_hang_up_with_the_exact_token(checks):
     checks["streak_result"] = _FIVE_FILLERS
 

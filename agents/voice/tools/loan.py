@@ -160,8 +160,9 @@ async def check_loan_eligibility(ctx: RunContext[FarmerContext], confirmed: bool
         session_id=ctx.deps.session_id,
         confirm=confirmed,
     )
-    logger.info("check_loan_eligibility outcome=%s session=%s code=%s sms=%s",
-                result.outcome, ctx.deps.session_id, result.code, result.sms_status)
+    # The loan code is the farmer's to redeem: logged only as present or not.
+    logger.info("check_loan_eligibility outcome=%s session=%s code_issued=%s sms=%s",
+                result.outcome, ctx.deps.session_id, bool(result.code), result.sms_status)
     if result.outcome in (le.DISABLED, le.ERROR):
         report_tool("unavailable", f"loan eligibility service: {result.outcome}")
     elif result.outcome == le.NO_PHONE:
