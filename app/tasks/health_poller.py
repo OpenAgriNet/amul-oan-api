@@ -83,7 +83,11 @@ def _report(url: str, ok: bool, detail: str) -> None:
     previous = _last_ok.get(url)
     _last_ok[url] = ok
     if ok and previous is False:
-        logger.info("health poller: %s recovered", url, extra={"event": "health_poll_recovered"})
+        # WARNING like "failing", so a prod log (WARNING+) shows the endpoint came back.
+        logger.warning(
+            "health poller: %s recovered", url,
+            extra={"event": "health_poll_recovered", "step": "health_poller", "outcome": "success"},
+        )
     elif not ok and previous is not False:
         logger.warning(
             "health poller: %s failing (%s)", url, detail,

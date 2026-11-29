@@ -210,7 +210,15 @@ def record_fallback(
 _TURN_SURFACES = frozenset({"chat", "voice"})
 _TURN_OUTCOMES = frozenset({"success", "error", "cancelled"})
 _TURN_REASONS = frozenset(
-    {"", "client_disconnect", "empty_answer", "stream_error", "all_tiers_failed", "budget_exceeded"}
+    {
+        "",
+        "client_disconnect",
+        "empty_answer",
+        "stream_error",
+        "moderation_failed",
+        "all_tiers_failed",
+        "budget_exceeded",
+    }
 )
 
 
