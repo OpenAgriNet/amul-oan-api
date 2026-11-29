@@ -24,6 +24,8 @@ import re
 
 import httpx
 
+from app import log_context
+
 from helpers.utils import get_logger
 from app.services.memory_store import MemoryStore, validate_config
 
@@ -81,7 +83,7 @@ async def fetch_memory_context(
 
     timeout = timeout_seconds or MEMORY_TIMEOUT_SECONDS
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
             store = MemoryStore(client, farmer_id)
             async def lookup():
                 if not await store.enabled():

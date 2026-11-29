@@ -74,6 +74,27 @@ def _endpoints() -> list[str]:
     ))
 
 
+# Last poll result per endpoint: a line is logged when it changes, not every
+# sweep (a dead endpoint used to log every 10 s per worker).
+_last_ok: dict[str, bool] = {}
+
+
+def _report(url: str, ok: bool, detail: str) -> None:
+    previous = _last_ok.get(url)
+    _last_ok[url] = ok
+    if ok and previous is False:
+        # WARNING like "failing", so a prod log (WARNING+) shows the endpoint came back.
+        logger.warning(
+            "health poller: %s recovered", url,
+            extra={"event": "health_poll_recovered", "step": "health_poller", "outcome": "success"},
+        )
+    elif not ok and previous is not False:
+        logger.warning(
+            "health poller: %s failing (%s)", url, detail,
+            extra={"event": "health_poll_failing", "step": "health_poller", "error_type": detail},
+        )
+
+
 async def _poll_once(client, endpoints: list[str], timeout_s: float) -> None:
     """One sweep: GET ``/health`` for each endpoint, report the outcome."""
     from app.llm_core import health
@@ -84,14 +105,15 @@ async def _poll_once(client, endpoints: list[str], timeout_s: float) -> None:
             resp = await client.get(url, timeout=timeout_s)
             status = getattr(resp, "status_code", None)
             if status == 200:
+                _report(url, True, "")
                 health.record_healthy_poll(endpoint)
             else:
-                logger.warning("health poller: %s -> HTTP %s", url, status)
+                _report(url, False, f"http_{status}")
                 health.record_failed_poll(endpoint)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("health poller: %s unreachable (%s)", url, exc)
+            _report(url, False, type(exc).__name__)
             health.record_failed_poll(endpoint)
 
 

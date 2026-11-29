@@ -661,8 +661,8 @@ async def _voice_agent_input(
 
     if settings.retrieval_audit_log:
         logger.info(
-            "RETRIEVAL_AUDIT query=%r session_id=%s process_id=%s target_lang=%s",
-            processing_query,
+            "RETRIEVAL_AUDIT query_chars=%s session_id=%s process_id=%s target_lang=%s",
+            len(processing_query or ""),
             session_id,
             process_id,
             requested_target_lang,

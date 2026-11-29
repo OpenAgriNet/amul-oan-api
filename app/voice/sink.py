@@ -279,9 +279,9 @@ async def render_for_caller(text_en: str, target_lang: str, *, execution) -> str
         return _prepare_voice_output(translated, normalized_target)
     except Exception as e:
         logger.error(
-            "Caller render translation failed; target_lang=%s text=%r error=%s",
+            "Caller render translation failed; target_lang=%s text_chars=%s error=%s",
             normalized_target,
-            text_en[:120],
+            len(text_en or ""),
             e,
         )
         return _trouble_message(normalized_target)
