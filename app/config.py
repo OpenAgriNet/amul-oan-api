@@ -278,8 +278,14 @@ class Settings(BaseSettings):
     beckn_redis_key_prefix: str = ""
     redis_socket_connect_timeout: int = 10
     redis_socket_timeout: int = 10
-    redis_max_connections: int = 100
+    # Per pool, per worker process. A command waits up to redis_socket_timeout for a
+    # free connection instead of opening more (app/core/cache.py).
+    redis_max_connections: int = 32
     redis_retry_on_timeout: bool = True
+    # Pooled connections unused this long are closed, so a burst doesn't pin them for the pod's life.
+    redis_pool_idle_timeout_s: float = 300.0
+    # PING a connection before reuse if it sat idle this long (catches server/NAT-closed sockets).
+    redis_health_check_interval_s: int = 30
 
     # Cache Configuration
     default_cache_ttl: int = 60 * 60 * 24  # 24 hours
