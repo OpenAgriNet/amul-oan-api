@@ -15,6 +15,7 @@ from agents.voice.services.farmer_identity import (
     CODE_PATTERN,
     invalid_identity_code_field,
 )
+from app.turn.external_writes import acts_externally
 from app.voice.models.union import UNION_BANNED_MESSAGE, any_union_banned_from_ai_calls
 from helpers.utils import get_logger
 
@@ -59,6 +60,7 @@ def _invalid_booking_identifier(
     return None
 
 
+@acts_externally  # books an AI technician visit
 async def create_ai_call(
     ctx: RunContext[FarmerContext],
     union_code: str,

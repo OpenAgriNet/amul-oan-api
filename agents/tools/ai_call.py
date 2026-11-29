@@ -17,6 +17,7 @@ from agents.tools.models.ai_call import AISpecies
 from agents.tools.models.union import any_union_banned_from_ai_calls, union_banned_message
 from agents.tools.telemetry import reason, report_tool
 from app.observability import record_api_result, start_observation
+from app.turn.external_writes import acts_externally
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -333,6 +334,7 @@ async def prepare_create_ai_call(
     return None
 
 
+@acts_externally  # books an AI technician visit
 async def create_ai_call(
     ctx: RunContext[FarmerContext],
     union_code: str,

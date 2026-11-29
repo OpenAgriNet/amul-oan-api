@@ -39,11 +39,18 @@ from app.voice.background import voice_background
 from app.voice.classifiers import voice_classifiers
 from app.voice.liveness import CallStaleness, RayaNudgeSender, VoiceLiveness
 from app.voice.pretranslation import voice_pretranslation
-from app.voice.sink import VoiceSink, _prepare_voice_output, render_for_caller
+from app.voice.sink import VoiceSink, _prepare_voice_output, failure_reply, render_for_caller
 from app.voice.telemetry import RouteTimings, VoiceTelemetry
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
+
+#: Voice's reply budget: a caller is in silence after the nudge. 2 of 25,823
+#: voice turns (10-27 Nov 2026) took longer than 30 s in all. 30 s, not less,
+#: leaves the managed tier ~10 s after the OSS tier's 20 s timeout: the 233
+#: voice turns it answered (30 days to 29 Nov) finished the agent at p50 23 s,
+#: p90 26 s.
+VOICE_REPLY_BUDGET_SECONDS = 30.0
 
 #: The voice surface's population of the seam.
 VOICE_SURFACE = SurfaceProfile(
@@ -55,6 +62,8 @@ VOICE_SURFACE = SurfaceProfile(
     liveness=VoiceLiveness,
     pretranslation=voice_pretranslation(render_for_caller),
     agent_input=voice_agent_input(render_for_caller),
+    failure_reply=failure_reply,
+    reply_budget_seconds=VOICE_REPLY_BUDGET_SECONDS,
 )
 
 

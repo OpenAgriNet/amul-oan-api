@@ -200,7 +200,7 @@ def test_a_raw_gate_decision_stays_raw(monkeypatch):
     assert seen["history_writes"] == []
 
 
-def test_an_agent_failure_before_its_first_chunk_is_raised_after_the_gate(monkeypatch):
+def test_an_agent_failure_before_its_first_chunk_gets_the_failure_reply_after_the_gate(monkeypatch):
     seen = _prepare(monkeypatch)
 
     def _explode(**_kw):
@@ -208,9 +208,9 @@ def test_an_agent_failure_before_its_first_chunk_is_raised_after_the_gate(monkey
 
     monkeypatch.setattr(chat_service.agrinet_agent, "iter", _explode)
 
-    with pytest.raises(RuntimeError, match="agent exploded"):
-        _run(_turn(), _surface(), seen)
+    emissions = _run(_turn(), _surface(), seen)
 
+    assert emissions == [TextEmission(chat_service._failure_reply(_turn()))]
     assert [e if isinstance(e, str) else e[0] for e in _Background.log] == ["built", "gate", "closed"]
     assert _Labels.seen[-1] == ("outcome", "error")
 
