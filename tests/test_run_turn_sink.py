@@ -151,7 +151,8 @@ def test_a_surface_without_a_sink_fails_before_the_agent_streams(monkeypatch):
 
 def test_a_chat_answer_that_fails_mid_stream_is_not_saved(monkeypatch):
     # Voice's sink catches a failure and the turn is still saved; chat's lets it
-    # propagate, so a half answer never goes into chat history.
+    # propagate to run_turn, which ends the half answer with the failure reply
+    # and never puts it into chat history.
     seen = patch_turn(monkeypatch)
 
     async def _dies(self, agent, prompt, *, message_history, deps, new_messages):
@@ -160,11 +161,14 @@ def test_a_chat_answer_that_fails_mid_stream_is_not_saved(monkeypatch):
 
     monkeypatch.setattr(ExecutionContext, "stream", _dies)
 
-    with pytest.raises(RuntimeError, match="agent stream died"):
-        asyncio.run(_collect(chat_service.run_turn(
-            _turn(source_lang="en", target_lang="en"), chat_service.CHAT_SURFACE, scheduler=_Scheduler()
-        )))
+    emissions = asyncio.run(_collect(chat_service.run_turn(
+        _turn(source_lang="en", target_lang="en"), chat_service.CHAT_SURFACE, scheduler=_Scheduler()
+    )))
 
+    assert emissions == [
+        TextEmission("Give clean water daily.", raw=True),
+        TextEmission("\n\n" + chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN),
+    ]
     assert seen["history_writes"] == []
     assert _outcomes(seen) == ["error"]
 

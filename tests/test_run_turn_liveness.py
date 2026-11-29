@@ -170,7 +170,7 @@ def test_a_classifier_answer_never_starts_liveness(monkeypatch):
     assert _Liveness.log == ["emit"]
 
 
-def test_a_failing_turn_still_stops_liveness(monkeypatch):
+def test_a_failing_turn_stops_liveness_before_its_failure_reply(monkeypatch):
     patch_turn(monkeypatch)
 
     def _explode(**_kw):
@@ -178,10 +178,10 @@ def test_a_failing_turn_still_stops_liveness(monkeypatch):
 
     monkeypatch.setattr(chat_service.agrinet_agent, "iter", _explode)
 
-    with pytest.raises(RuntimeError):
-        _run(_turn(), _surface(), side_channel=_Sender())
+    emissions = _run(_turn(), _surface(), side_channel=_Sender())
 
-    assert _Liveness.log == ["built", "stopped"]
+    assert emissions == [TextEmission(chat_service._failure_reply(_turn()))]
+    assert _Liveness.log == ["built", "stopped", "emit"]
 
 
 def test_a_gate_answer_stops_liveness_before_it_goes_out(monkeypatch):

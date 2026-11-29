@@ -561,3 +561,11 @@ class SurfaceProfile:
     #: Languages switched off for this surface, whose turns are answered in
     #: English. Chat's come from its ``*_CHAT_ENABLED`` settings; voice has none.
     disabled_languages: Optional[Callable[[], set[str]]] = None
+    #: What the caller is told when the turn fails before it is answered: the
+    #: agent's tiers all failed, or the reply budget ran out. A fixed line in the
+    #: turn's language, so it needs no model. Left unset, the failure propagates.
+    failure_reply: Optional[Callable[[Turn], str]] = None
+    #: Seconds from the start of the turn to the first text the caller gets.
+    #: Past it the turn stops waiting and sends ``failure_reply``. A pipeline
+    #: file's ``reply_budget_seconds`` setting overrides it; None means no budget.
+    reply_budget_seconds: Optional[float] = None
