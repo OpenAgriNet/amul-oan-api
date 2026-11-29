@@ -32,6 +32,8 @@ from functools import lru_cache
 from typing import Any, Optional
 
 import httpx
+
+from app import log_context
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -112,7 +114,8 @@ def _capture_http_client() -> httpx.AsyncClient:
     inherits httpx's 5s default, which would abort long streaming agent runs.
     """
     client = httpx.AsyncClient(
-        event_hooks={"request": [_capture_request_hook]},
+        # The request/turn ids ride along to LiteLLM / vLLM as X-Request-ID etc.
+        event_hooks={"request": [_capture_request_hook, log_context.httpx_request_hook]},
         timeout=httpx.Timeout(600.0, connect=5.0),
     )
     _HTTP_CLIENTS.add(client)

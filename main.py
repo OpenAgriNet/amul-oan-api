@@ -1,6 +1,10 @@
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
+# JSON lines on stdout for every logger, before anything else logs (LOG_LEVEL, LOG_FORMAT).
+from app import logging_setup
+
+logging_setup.configure(settings.log_level, settings.log_format, settings.environment)
 from contextlib import asynccontextmanager
 from app.tasks.scheme_scheduler import start_scheme_scheduler, stop_scheme_scheduler
 from app.tasks.telemetry_queue import start_telemetry_worker, stop_telemetry_worker
@@ -28,32 +32,14 @@ import app.observability  # noqa: F401, E402
 # Import all routers
 from app.routers import chat, transcribe, suggestions, tts, health, auth, user, telemetry, beckn, webhooks, ui_flags
 import logging
-import re
 
-
-class _RedactQueryParam(logging.Filter):
-    """uvicorn's access line carries the GET query string, i.e. the farmer's raw message."""
-
-    _QUERY = re.compile(r"([?&])query=[^&]*")
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple) and len(record.args) >= 3:
-            args = list(record.args)
-            args[2] = self._QUERY.sub(r"\1query=<redacted>", str(args[2]))
-            record.args = tuple(args)
-        return True
-
-
-logging.getLogger("uvicorn.access").addFilter(_RedactQueryParam())
+logger = logging.getLogger("main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan events for startup and shutdown"""
     # Startup
-    print(f"🚀 {settings.app_name} starting up...")
-    print(f"📍 Environment: {settings.environment}")
-    print(f"🔧 Debug mode: {settings.debug}")
-    print(f"🌐 CORS origins: {settings.allowed_origins}")
+    logger.info("startup", extra={"event": "app_startup", "debug": settings.debug})
     # Every supported private-data and booking tool now requires the callback
     # bridge. Refuse a superficially healthy deployment that cannot complete a
     # tool transaction.
@@ -71,7 +57,7 @@ async def lifespan(app: FastAPI):
     except _llm_runtime.BootRefused:  # intentional hard-gate — must NOT be swallowed
         raise
     except Exception as _llm_exc:  # pragma: no cover - defensive
-        print(f"⚠️  llm_core configure skipped: {_llm_exc}")
+        logger.error("llm_core configure skipped", exc_info=True, extra={"event": "llm_core_configure_failed"})
     await start_telemetry_worker()
     await start_scheme_scheduler()
     await start_farmer_refresh_worker()
@@ -91,7 +77,7 @@ async def lifespan(app: FastAPI):
     await stop_farmer_refresh_worker()
     await stop_scheme_scheduler()
     await stop_telemetry_worker()
-    print(f"🛑 {settings.app_name} shutting down...")
+    logger.info("shutdown", extra={"event": "app_shutdown"})
 
 # Disable API docs in production to avoid exposing full API surface
 _docs_enabled = settings.environment != "production"
@@ -122,6 +108,9 @@ app.add_middleware(
 from app.metrics import RequestMetricsMiddleware  # noqa: E402
 
 app.add_middleware(RequestMetricsMiddleware)
+# Request id + one access line per request; added last so it is the outermost
+# user middleware and sees every response and exception.
+app.add_middleware(logging_setup.RequestLogMiddleware)
 
 
 @app.get("/")

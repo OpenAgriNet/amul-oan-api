@@ -528,7 +528,8 @@ async def _check_moderation_legacy(
                 attempts=attempts,
             )
     except asyncio.TimeoutError:
-        logger.error(
+        # Fails open: degraded, the turn goes on.
+        logger.warning(
             "Moderation timed out - source_lang=%s model=%s timeout=%.2fs query_chars=%s",
             source_lang,
             model,
@@ -550,10 +551,10 @@ async def _check_moderation_legacy(
             attempts=attempts,
         )
     except Exception as e:
-        logger.error(
+        logger.warning(
             "Moderation failed - source_lang=%s error=%s query_chars=%s",
             source_lang,
-            e,
+            type(e).__name__,
             len(text),
         )
         attempts[0]["status"] = "error"

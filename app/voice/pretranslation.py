@@ -561,7 +561,8 @@ async def _translate_to_english_pretranslation(
             observation.update(output=translated_text)
             return translated_text
     except asyncio.TimeoutError as e:
-        logger.error(
+        # Raised to the tier walker, which falls back: degraded here.
+        logger.warning(
             "%s pretranslation timed out - source_lang=%s model=%s timeout_seconds=%.2f query_chars=%s",
             label,
             source_lang,

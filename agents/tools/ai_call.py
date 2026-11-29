@@ -359,8 +359,8 @@ async def create_ai_call(
     invalid_field = _invalid_booking_identifier(union_code, society_code, farmer_code, user_id)
     if invalid_field is not None:
         logger.warning(
-            "AI call blocked: invalid %s; session=%s union=%s society=%s farmer=%s user_id=%s",
-            invalid_field, session_id, union_code, society_code, farmer_code, user_id,
+            "AI call blocked: invalid %s; union=%s society=%s",
+            invalid_field, union_code, society_code,
         )
         report_tool("error", f"invalid {invalid_field}")
         return INVALID_IDENTIFIERS_MESSAGE
@@ -493,11 +493,10 @@ async def _book_via_network(
             if _owned and (pre_send or refused):
                 await release_reservation(session_id, AI_CALL_CACHE_NAMESPACE)
             logger.warning(
-                "Network AI call errored for union=%s society=%s farmer=%s species=%s "
+                "Network AI call errored for union=%s society=%s species=%s "
                 "pre_send=%s refused=%s reservation=%s: %r",
                 union_code,
                 society_code,
-                farmer_code,
                 species.value,
                 pre_send,
                 refused,
@@ -532,11 +531,10 @@ async def _book_via_network(
             if _owned and result.authoritative_no_booking:
                 await release_reservation(session_id, AI_CALL_CACHE_NAMESPACE)
             logger.info(
-                "Network AI call failed for union=%s society=%s farmer=%s species=%s "
+                "Network AI call failed for union=%s society=%s species=%s "
                 "authoritative=%s reservation=%s",
                 union_code,
                 society_code,
-                farmer_code,
                 species.value,
                 result.authoritative_no_booking,
                 "released" if (_owned and result.authoritative_no_booking) else "held",
@@ -563,10 +561,9 @@ async def _book_via_network(
             await mark_booked(heat_alert_event_id)
 
         logger.info(
-            "Network AI call succeeded for union=%s society=%s farmer=%s species=%s ticket=%s",
+            "Network AI call succeeded for union=%s society=%s species=%s ticket=%s",
             union_code,
             society_code,
-            farmer_code,
             species.value,
             result.ticket,
         )

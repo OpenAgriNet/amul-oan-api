@@ -119,7 +119,6 @@ async def _decode_jwt_token(token: str) -> dict:
             },
         )
 
-        logger.info(f"Decoded token: {decoded_token}")
         return decoded_token
     except jwt.ExpiredSignatureError:
         logger.warning("Token has expired")
