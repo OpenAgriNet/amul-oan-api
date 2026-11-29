@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from contextlib import asynccontextmanager
@@ -84,8 +84,11 @@ async def lifespan(app: FastAPI):
     await start_health_poller()
     await start_webhook_cleanup_worker()
     await heat_alert_call.recover()
+    from app import metrics as _metrics
+    await _metrics.start_pool_sampler()
     yield
     # Shutdown
+    await _metrics.stop_pool_sampler()
     await outbound_call.cancel_scheduled()
     await stop_webhook_cleanup_worker()
     await stop_health_poller()
@@ -120,6 +123,11 @@ app.add_middleware(
     expose_headers=["X-Trace-Id"],
 )
 
+# Request latency and status per route, outermost so it sees every response.
+from app.metrics import RequestMetricsMiddleware  # noqa: E402
+
+app.add_middleware(RequestMetricsMiddleware)
+
 
 @app.get("/")
 async def root():
@@ -132,10 +140,16 @@ async def root():
     }
 
 @app.get("/metrics")
-async def metrics():
+def metrics(request: Request):
     """Prometheus exposition for the unified LLM pipeline (plain text, no auth,
     scraped internally). render() is a no-op safe stub when prometheus_client is
-    absent, so this route works whether or not the dependency is installed."""
+    absent, so this route works whether or not the dependency is installed.
+
+    Prometheus scrapes the pod directly; a request that came through the ingress
+    carries X-Forwarded-For / X-Real-IP and gets a 404, so internal endpoint names
+    stay inside the cluster. Sync, so render()'s file reads run off the event loop."""
+    if "x-forwarded-for" in request.headers or "x-real-ip" in request.headers:
+        return Response(status_code=404)
     from app import metrics as _metrics
     body, content_type = _metrics.render()
     return Response(content=body, media_type=content_type)
