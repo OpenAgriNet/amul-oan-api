@@ -597,12 +597,16 @@ async def _attempt_events(
         # Single-task teardown: cancelling _drain unwinds run_stream's scope in its
         # OWN task (its finally closes ``source`` there). The consumer never
         # entered an anyio scope, so an outer aclose (disconnect) is safe.
+        # ``asyncio.wait`` rather than ``await task``: awaiting a task forwards any
+        # further cancel of this consumer into it, and an anyio scope cancel (how
+        # Starlette ends a streaming response on disconnect) re-cancels every loop
+        # step, which would interrupt ``_drain`` closing ``source`` and leak the
+        # connection. ``_DRAINS`` keeps the task alive if we stop waiting.
         if not task.done():
             task.cancel()
-        try:
-            await task
-        except BaseException:
-            pass
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # retrieved; _drain forwards real failures via the queue
 
 
 async def stream_with_fallback(

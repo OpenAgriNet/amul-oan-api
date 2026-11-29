@@ -296,3 +296,48 @@ def test_hangup_closes_source_in_its_own_task(monkeypatch, hangup):
 
     asyncio.run(drive())
     assert state.get("closed_in") is state["task"]
+
+
+def test_scope_cancel_while_waiting_lets_source_finish_closing(monkeypatch):
+    """Starlette ends a streaming response on disconnect with an anyio scope
+    cancel, which re-cancels the consumer on every loop step. If the consumer is
+    parked on the queue, those cancels must not reach the drain task while it is
+    closing the source (an httpx response needs several awaits to release its
+    pooled connection)."""
+    import anyio
+
+    monkeypatch.setattr(fb, "emit", lambda event: None)
+    state = {"closed": False}
+
+    async def source(target):
+        try:
+            while True:
+                await asyncio.sleep(0.01)  # model slower than the caller
+                yield "chunk"
+        finally:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            state["closed"] = True
+
+    async def drive():
+        started = anyio.Event()
+
+        async def consume():
+            async for _ in fb.stream_with_fallback(
+                step=Step.AGENT,
+                session_id="s1",
+                make_stream=source,
+                chain=[_chain(ttft_ms=1000)[0]],
+            ):
+                started.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(consume)
+            await started.wait()
+            await asyncio.sleep(0.05)
+            tg.cancel_scope.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    asyncio.run(drive())
+    assert state["closed"]
