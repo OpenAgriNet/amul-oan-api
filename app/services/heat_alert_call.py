@@ -15,6 +15,7 @@ knows which animal it is about and books for that account.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import uuid
 from dataclasses import asdict
@@ -113,15 +114,22 @@ async def call_farmer(event_id: uuid.UUID, rate_limit_retries: int = 0) -> None:
     try:
         species = await _species(event, await _account(event))
     except Exception:
-        logger.exception("Heat-alert species lookup failed id=%s", event_id)
+        logger.warning("Heat-alert species lookup failed id=%s", event_id, exc_info=True)  # degraded: generic word
         species = ""  # the script then says "પશુ"
     try:
         call_uuid = await _dial(event, species)
     except outbound_call.OutboundCallError as exc:
-        logger.warning("Heat-alert call not placed id=%s reason=%s", event_id, exc)
+        retry = str(exc) == "rate_limited" and rate_limit_retries < _RATE_LIMIT_RETRIES
+        # A retry still to come is degraded; otherwise the farmer gets no call.
+        logger.log(
+            logging.WARNING if retry else logging.ERROR,
+            "Heat-alert call not placed id=%s reason=%s retry=%s", event_id, exc, retry,
+            extra={"event": "heat_alert_call_not_placed", "step": "heat_alert_call",
+                   "error_type": str(exc)[:64], "outcome": "degraded" if retry else "error"},
+        )
         # A definite refusal releases the claim; an ambiguous one keeps it, the call may exist.
         await _record(event_id, called=exc.ambiguous, call_error=str(exc)[:64])
-        if str(exc) == "rate_limited" and rate_limit_retries < _RATE_LIMIT_RETRIES:
+        if retry:
             delay = _RATE_LIMIT_RETRY_SECONDS * (1 + random.random())
             schedule(event_id, datetime.now(timezone.utc) + timedelta(seconds=delay), rate_limit_retries + 1)
         return
@@ -305,7 +313,7 @@ async def _species(event: HeatAlertWebhookEvent, account: AuthenticatedFarmerAcc
     except asyncio.TimeoutError:
         logger.warning("Heat-alert species lookup timed out id=%s", event.id)
     except Exception:
-        logger.exception("Heat-alert species lookup failed id=%s", event.id)
+        logger.warning("Heat-alert species lookup failed id=%s", event.id, exc_info=True)  # degraded: generic word
     return ""
 
 

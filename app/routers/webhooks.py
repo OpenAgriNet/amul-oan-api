@@ -180,7 +180,10 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
             "Heat alert webhook persistence failed alert_id=%s device_id=%s error=%s",
             payload.alert_id,
             payload.device_id,
-            exc,
+            # Type only: a DB error's text carries the row's values (farmer contact).
+            type(exc).__name__,
+            extra={"event": "heat_alert_persist_failed", "step": "heat_alert_webhook",
+                   "error_type": type(exc).__name__},
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

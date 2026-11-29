@@ -93,8 +93,8 @@ async def create_ai_call(
     """
     session_id = ctx.deps.session_id
     logger.info(
-        "AI call tool invoked: session=%s union=%s society=%s user_id=%s species=%s",
-        session_id, union_code, society_code, user_id, species.value,
+        "AI call tool invoked: union=%s society=%s species=%s",
+        union_code, society_code, species.value,
     )
 
     # Moderation runs concurrently with the agent, so this booking write must
@@ -126,8 +126,8 @@ async def create_ai_call(
     )
     if invalid_field is not None:
         logger.warning(
-            "AI call blocked: invalid %s; session=%s union=%s society=%s user_id=%s",
-            invalid_field, session_id, union_code, society_code, user_id,
+            "AI call blocked: invalid %s; union=%s society=%s",
+            invalid_field, union_code, society_code,
         )
         report_tool("error", f"invalid {invalid_field}")
         return INVALID_IDENTIFIERS_MESSAGE

@@ -1006,7 +1006,7 @@ def _prepare_translation_inputs(text, source_lang, target_lang, max_output_chars
             gu_en_index=_voice_gu_en_index() if _is_voice_channel() else None,
         )
         if mini_glossary:
-            logger.info(f"Translation prompt: injected mini glossary ({len(mini_glossary.splitlines())} terms)")
+            logger.debug(f"Translation prompt: injected mini glossary ({len(mini_glossary.splitlines())} terms)")
     instruction = _build_translation_instruction(
         text, source_lang, target_lang,
         mini_glossary=mini_glossary, max_output_chars=max_output_chars, species=species,
@@ -1063,7 +1063,12 @@ async def _raw_translategemma_stream(
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                logger.error(f"Translation API error {response.status}: {error_text}")
+                # Raised to the fallback walker, which logs the tier failure.
+                logger.warning(
+                    "Translation API error status=%s body_chars=%s", response.status, len(error_text or ""),
+                    extra={"event": "translation_api_error", "step": "translation",
+                           "error_type": f"http_{response.status}"},
+                )
                 raise _TranslationHTTPError(response.status, error_text)
 
             buffer = b""
@@ -1205,7 +1210,12 @@ async def _raw_translategemma_unary(
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                logger.error(f"Translation API error {response.status}: {error_text}")
+                # Raised to the fallback walker, which logs the tier failure.
+                logger.warning(
+                    "Translation API error status=%s body_chars=%s", response.status, len(error_text or ""),
+                    extra={"event": "translation_api_error", "step": "translation",
+                           "error_type": f"http_{response.status}"},
+                )
                 raise _TranslationHTTPError(response.status, error_text)
 
             result = await response.json()
@@ -1512,7 +1522,7 @@ async def translate_text_stream_fast(
     instruction, tg_prompt = _prepare_translation_inputs(
         text, source_lang, target_lang, max_output_chars, species=species
     )
-    logger.info(f"Fast streaming translation {source_lang} -> {target_lang} via post-translation chain")
+    logger.debug(f"Fast streaming translation {source_lang} -> {target_lang} via post-translation chain")
 
     def _make_stream(tier):
         if tier.provider == "translategemma":

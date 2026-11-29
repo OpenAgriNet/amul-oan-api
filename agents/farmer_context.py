@@ -34,6 +34,9 @@ from agents.tools.models.union import (
 )
 from agents.tools.telemetry import reason
 from app.observability import get_langfuse_client
+import logging
+
+from app.logging_setup import log_every
 from helpers.utils import get_logger
 
 
@@ -277,7 +280,11 @@ async def _get_ai_technicians_for_farmer(
             force_refresh=force_refresh,
         )
     except Exception as exc:
-        logger.warning("AI technician Beckn lookup failed: %s", exc)
+        log_every(
+            logger, logging.WARNING, "ai_technician_beckn_lookup_failed", 300.0,
+            "AI technician Beckn lookup failed: %s", exc,
+            extra={"event": "ai_technician_lookup_failed", "step": "farmer_context", "error_type": type(exc).__name__},
+        )
         _record_lookup("ai_technicians", reason(exc))
         return None, "AI technician details could not be fetched right now."
     if technicians is None:
