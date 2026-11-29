@@ -4,15 +4,65 @@ Core cache instance configuration using Redis and aiocache.
 This module provides the cache instance that other parts of the application can use.
 Uses enhanced Redis configuration with connection pooling and timeouts.
 """
+import asyncio
+import time
 from enum import Enum
 
 from aiocache import Cache
 from aiocache.serializers import JsonSerializer
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, ConnectionPool, Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialWithJitterBackoff
 from app.config import settings
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
+
+
+class IdleClosingPool(BlockingConnectionPool):
+    """Bounded pool that also closes connections left idle by a burst.
+
+    redis-py pools never close a connection once it's back in the pool, so each
+    worker held its busiest moment's connection count for the life of the pod.
+    Here a command waits (up to ``timeout``) for a free connection once
+    ``max_connections`` are out, and a connection unused for ``idle_timeout``
+    seconds is closed on the next release.
+
+    release() books the connection back in before its first await. The parent's
+    release takes the condition lock first, so a task cancelled while waiting for
+    that lock kept the connection counted as in use for good.
+    """
+
+    def __init__(self, *, idle_timeout: float, **kwargs):
+        super().__init__(**kwargs)
+        self.idle_timeout = idle_timeout
+
+    async def release(self, connection):
+        connection.amul_idle_since = time.monotonic()
+        await ConnectionPool.release(self, connection)
+        await self._close_idle()
+        await asyncio.shield(self._wake_waiter())
+
+    async def _close_idle(self):
+        cutoff = time.monotonic() - self.idle_timeout
+        stale = [c for c in self._available_connections if getattr(c, "amul_idle_since", cutoff) < cutoff]
+        for conn in stale:
+            self._available_connections.remove(conn)
+            # nowait closes the socket before the coroutine's first await.
+            await conn.disconnect(nowait=True)
+
+    async def _wake_waiter(self):
+        async with self._condition:
+            self._condition.notify()
+
+
+def _pool_kwargs() -> dict:
+    return {
+        "idle_timeout": settings.redis_pool_idle_timeout_s,
+        "timeout": settings.redis_socket_timeout,
+        "health_check_interval": settings.redis_health_check_interval_s,
+    }
+
 
 cache = Cache(
     cache_class=Cache.REDIS, # pyright: ignore
@@ -20,7 +70,8 @@ cache = Cache(
     port=settings.redis_port,
     db=settings.redis_db,
     password=settings.redis_password,
-    connection_pool_kwargs={"username": settings.redis_username},
+    connection_pool_class=IdleClosingPool,
+    connection_pool_kwargs={"username": settings.redis_username, **_pool_kwargs()},
     serializer=JsonSerializer(),
     ttl=settings.default_cache_ttl,
     timeout=settings.redis_socket_timeout,
@@ -31,19 +82,31 @@ cache = Cache(
 # Raw async Redis client for operations aiocache doesn't expose: SET NX locks,
 # set-based queues (SADD/SPOP), TTL/EXISTS. Used by the farmer SWR cache layer.
 # Shares the same instance/db/prefix as `cache`. username and password pass
-# through from settings; both None means no AUTH is sent.
-redis_client = Redis(
-    host=settings.redis_host,
-    port=settings.redis_port,
-    db=settings.redis_db,
-    username=settings.redis_username,
-    password=settings.redis_password,
-    socket_connect_timeout=settings.redis_socket_connect_timeout,
-    socket_timeout=settings.redis_socket_timeout,
-    max_connections=settings.redis_max_connections,
-    retry_on_timeout=settings.redis_retry_on_timeout,
-    decode_responses=True,
+# through from settings; both None means no AUTH is sent. The one str-decoding
+# client per process: scheme ingestion (chat and voice) reuses it.
+redis_client = Redis.from_pool(
+    IdleClosingPool(
+        host=settings.redis_host,
+        port=settings.redis_port,
+        db=settings.redis_db,
+        username=settings.redis_username,
+        password=settings.redis_password,
+        socket_connect_timeout=settings.redis_socket_connect_timeout,
+        socket_timeout=settings.redis_socket_timeout,
+        max_connections=settings.redis_max_connections,
+        retry_on_timeout=settings.redis_retry_on_timeout,
+        # Redis()'s default retry policy, which from_pool doesn't apply.
+        retry=Retry(ExponentialWithJitterBackoff(base=1, cap=10), 3),
+        decode_responses=True,
+        **_pool_kwargs(),
+    )
 )
+
+
+async def close_redis() -> None:
+    """Close both pools at shutdown."""
+    await cache.close()
+    await redis_client.aclose()
 
 
 def build_cache_key(key: str, namespace: str | None = None) -> str:
