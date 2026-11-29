@@ -35,7 +35,8 @@ from app.observability import non_turn_root
 from app.services.telemetry_stamps import BACKGROUND_JOB, non_turn_v1_metadata
 from agents.tools.models.farmer_transport import AnimalRecord, FarmerDataEnvelope, FarmerRecord
 from agents.tools.models.union import is_ai_call_banned_union
-from agents.tools.beckn.amul import fetch_animal_profile, search_ai_technicians
+from agents.tools.beckn.amul import animal_cache_entries, fetch_animal_profile, search_ai_technicians
+from agents.tools.response_cache import prefetched
 from agents.tools.farmer import normalize_phone_to_mobile
 import logging
 
@@ -827,7 +828,14 @@ async def _fetch_animals(
             lastHealthActivity=animal.last_health_activity,
         )
 
-    animals = await asyncio.gather(*(_fetch(farmer, tag) for farmer, tag in jobs))
+    # One MGET for the cached profiles instead of a GET per tag (force_refresh skips the read).
+    entries = [] if force_refresh else [
+        entry
+        for farmer, tag in jobs
+        for entry in animal_cache_entries(tag, farmer.model_dump().get("unionCode"))
+    ]
+    async with prefetched(entries):
+        animals = await asyncio.gather(*(_fetch(farmer, tag) for farmer, tag in jobs))
     by_farmer: dict[int, list[AnimalRecord]] = {}
     for (farmer, _), animal in zip(jobs, animals):
         if animal is not None:

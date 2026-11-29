@@ -10,9 +10,15 @@ class MemoryCache:
         self.set_calls = []
         self.delete_calls = []
 
+        self.multi_get_calls = []
+
     async def get(self, key, *, namespace):
         self.get_calls.append((key, namespace))
         return self.values.get((namespace, key))
+
+    async def multi_get(self, keys, *, namespace):
+        self.multi_get_calls.append((list(keys), namespace))
+        return [self.values.get((namespace, key)) for key in keys]
 
     async def set(self, key, value, *, ttl, namespace):
         self.set_calls.append((key, value, ttl, namespace))
@@ -169,3 +175,82 @@ def test_banas_visit_ttl_follows_the_animal_ttl_unless_set(monkeypatch):
     assert Settings().agent_banas_cache_ttl_seconds == 21600
     monkeypatch.setenv("AGENT_BANAS_CACHE_TTL_SECONDS", "120")
     assert Settings().agent_banas_cache_ttl_seconds == 120
+
+
+@pytest.mark.asyncio
+async def test_prefetched_block_reads_every_entry_in_one_mget(monkeypatch):
+    memory = MemoryCache()
+    monkeypatch.setattr(response_cache, "cache", memory)
+    policy = _policy()
+    loads = []
+
+    def arguments(item):
+        async def loader():
+            loads.append(item)
+            return [item]
+
+        return dict(
+            policy=policy, identity={"tag": item}, loader=loader,
+            encode=lambda value: value, decode=lambda value: value, is_negative=lambda value: not value,
+        )
+
+    await response_cache.get_or_load(**arguments("cached"))
+    memory.get_calls.clear()
+
+    async with response_cache.prefetched([(policy, {"tag": "cached"}), (policy, {"tag": "missing"})]):
+        hit = await response_cache.get_or_load(**arguments("cached"))
+        miss = await response_cache.get_or_load(**arguments("missing"))
+
+    assert (hit, miss) == (["cached"], ["missing"])
+    assert len(memory.multi_get_calls) == 1 and memory.get_calls == []
+    assert loads == ["cached", "missing"]  # the warm-up load, then the miss
+    await response_cache.get_or_load(**arguments("cached"))
+    assert len(memory.get_calls) == 1  # outside the block, a normal GET again
+
+
+@pytest.mark.asyncio
+async def test_farmer_context_reads_a_whole_herd_from_the_cache_in_one_round_trip(monkeypatch):
+    from agents import farmer_context
+    from agents.tools.beckn import amul
+    from agents.tools.models.animal import AnimalModel
+    from agents.tools.models.cvcc import CvccHealthResponseModel
+    from agents.tools.models.farmer import FarmerModel
+
+    memory = MemoryCache()
+    monkeypatch.setattr(response_cache, "cache", memory)
+    tags = [f"TAG-{n}" for n in range(59)]
+    for tag in tags:
+        for policy, identity in amul.animal_cache_entries(tag, "U-KAIRA", cvcc=True):
+            model = (
+                AnimalModel.model_validate({"tagNumber": tag, "breed": "Gir"})
+                if policy is response_cache.ANIMAL_CACHE_POLICY
+                else CvccHealthResponseModel.model_validate({"msg": "success", "data": {"Tag": tag}})
+            )
+            key = response_cache._cache_key(policy, identity)
+            memory.values[(response_cache._CACHE_NAMESPACE, key)] = {
+                "version": response_cache._CACHE_VERSION, "value": amul._dump_optional_model(model),
+            }
+
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Kaira", "unionCode": "U-KAIRA", "societyCode": "S1",
+            "farmerCode": "F1", "farmerName": "Farmer One", "tagNo": ",".join(tags),
+        })]
+
+    async def technicians(**kwargs):
+        return []
+
+    async def no_live_call(*args, **kwargs):
+        raise AssertionError("cache hit expected")
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(amul, "_fetch_animal_profile_live", no_live_call)
+    monkeypatch.setattr(amul, "_fetch_cvcc_health_live", no_live_call)
+
+    bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
+
+    assert all(tag in bundle.markdown for tag in tags)
+    assert len(memory.multi_get_calls) == 1 and len(memory.multi_get_calls[0][0]) == 2 * len(tags)
+    assert memory.get_calls == []
+

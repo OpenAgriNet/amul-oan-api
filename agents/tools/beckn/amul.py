@@ -26,6 +26,7 @@ from agents.tools.response_cache import (
     BANAS_CACHE_POLICY,
     CVCC_CACHE_POLICY,
     FARMER_CACHE_POLICY,
+    ResponseCachePolicy,
     get_or_load,
 )
 from agents.tools.beckn.operations import (
@@ -389,6 +390,25 @@ async def _fetch_animal_profile_live(
     return _animal_model(_animal_groups(primary))
 
 
+def _tag_identity(tag_id: str, union_code: Optional[str]) -> dict[str, Optional[str]]:
+    return {"tag_id": tag_id, "union_code": union_code}
+
+
+def animal_cache_entries(
+    tag_id: str, union_code: Optional[str], *, banas: bool = False, cvcc: bool = False
+) -> list[tuple[ResponseCachePolicy, dict[str, Optional[str]]]]:
+    """The response-cache entries fetch_animal_profile (and, when asked,
+    fetch_banas_visits / fetch_cvcc_health) read for one tag: what a caller
+    passes to response_cache.prefetched() before fetching many tags at once."""
+    identity = _tag_identity(tag_id, union_code)
+    entries = [(ANIMAL_CACHE_POLICY, identity)]
+    if banas:
+        entries.append((BANAS_CACHE_POLICY, identity))
+    if cvcc:
+        entries.append((CVCC_CACHE_POLICY, identity))
+    return entries
+
+
 async def fetch_animal_profile(
     tag_id: str,
     *,
@@ -400,7 +420,7 @@ async def fetch_animal_profile(
     """Fetch an animal profile, reusing a recent successful Beckn response."""
     return await get_or_load(
         policy=ANIMAL_CACHE_POLICY,
-        identity={"tag_id": tag_id, "union_code": union_code},
+        identity=_tag_identity(tag_id, union_code),
         loader=lambda: _fetch_animal_profile_live(
             tag_id,
             union_code=union_code,
@@ -510,7 +530,7 @@ async def fetch_cvcc_health(
     """Fetch CVCC history, reusing a short-lived successful response."""
     return await get_or_load(
         policy=CVCC_CACHE_POLICY,
-        identity={"tag_id": tag_id, "union_code": union_code},
+        identity=_tag_identity(tag_id, union_code),
         loader=lambda: _fetch_cvcc_health_live(
             tag_id,
             union_code=union_code,
@@ -608,7 +628,7 @@ async def fetch_banas_visits(
     """Fetch Banas operated visits, reusing a recent successful response."""
     return await get_or_load(
         policy=BANAS_CACHE_POLICY,
-        identity={"tag_id": tag_id, "union_code": union_code},
+        identity=_tag_identity(tag_id, union_code),
         loader=lambda: _fetch_banas_visits_live(
             tag_id,
             union_code=union_code,
