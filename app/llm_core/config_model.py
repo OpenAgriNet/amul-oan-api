@@ -262,6 +262,10 @@ class SurfaceSettings(BaseModel):
     #: The Langfuse environment the surface's traces land in
     #: (LANGFUSE_TRACING_ENVIRONMENT).
     langfuse_environment: Optional[str] = None
+    #: When moderation gives no verdict (timeout or error on every tier), let the
+    #: turn go on to the agent instead of refusing it. Bookings go on too; only a
+    #: real reject stops them. No env var: on unless the file turns it off.
+    moderation_fail_open: Optional[bool] = None
 
     model_config = {"frozen": True, "extra": "forbid"}
 

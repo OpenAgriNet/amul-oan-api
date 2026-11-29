@@ -323,10 +323,10 @@ async def create_ai_call(
     #
     # Both protections below run before the Beckn booking operation.
 
-    # A booking is IRREVERSIBLE, so block on the moderation verdict before writing.
-    # On the voice path moderation runs concurrently with the agent; this refuses
-    # the booking if the query was rejected. No-op on the chat path (no moderation
-    # task attached → returns True), so chat behaviour is unchanged.
+    # On the voice path moderation runs concurrently with the agent, so wait for its
+    # verdict before writing: a query it rejected never books. A turn it could not
+    # check (failed open) still books, logged by ensure_in_scope. On chat a rejected
+    # query never reaches the agent, so this passes there.
     if not await ctx.deps.ensure_in_scope():
         logger.info("AI call blocked: query failed moderation; session=%s", session_id)
         return OUT_OF_SCOPE_MESSAGE
