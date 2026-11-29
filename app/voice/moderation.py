@@ -378,7 +378,7 @@ async def check_moderation(
             attempt_info["status"] = "error"
             attempt_info["error_class"] = type(exc).__name__
             attempt_info["error_reason"] = classify(exc).value
-            failure_kinds.append(outage.failure_kind(exc))
+            failure_kinds.append(outage.failure_kind(exc, managed=attempt.kind == "managed"))
             raise
 
     try:
