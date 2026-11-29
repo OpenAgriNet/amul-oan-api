@@ -266,6 +266,9 @@ class SurfaceSettings(BaseModel):
     #: turn go on to the agent instead of refusing it. Bookings go on too; only a
     #: real reject stops them. No env var: on unless the file turns it off.
     moderation_fail_open: Optional[bool] = None
+    #: Seconds to the caller's first text before the turn sends its failure
+    #: reply instead (the surface's ``reply_budget_seconds`` when left out).
+    reply_budget_seconds: Optional[float] = Field(default=None, gt=0)
 
     model_config = {"frozen": True, "extra": "forbid"}
 

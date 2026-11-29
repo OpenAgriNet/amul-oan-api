@@ -19,6 +19,7 @@ from agents.tools import loan_eligibility as le
 from agents.tools.farmer_cache import _phone_log_hash
 from agents.tools.farmer_envelope import collect_farmer_accounts
 from app.config import settings
+from app.turn.external_writes import acts_externally
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -121,6 +122,8 @@ async def _resolve_accounts(ctx: RunContext[FarmerContext]):
         return accounts
 
 
+# Only confirmed=true issues the loan code and sends the SMS.
+@acts_externally(when=lambda args: bool(args.get("confirmed")))
 async def check_loan_eligibility(ctx: RunContext[FarmerContext], confirmed: bool = False) -> str:
     """
     Check a farmer's micro-loan eligibility and — only after the farmer CONFIRMS —
