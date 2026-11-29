@@ -400,6 +400,36 @@ def test_moderation_block_runs_before_union_ban(monkeypatch):
     assert calls["n"] == 0
 
 
+@pytest.mark.parametrize("failed_open", [True, False])
+def test_a_failed_open_moderation_still_books_and_a_real_reject_does_not(monkeypatch, failed_open):
+    """Moderation gave no verdict (failed open): the farmer is authenticated and
+    the booking goes on. A real reject verdict still stops it."""
+    from agents.deps import FarmerContext
+    from app.voice.moderation import ModerationVerdict
+
+    calls = {"n": 0, "reserve": 0}
+    _patch_booking(monkeypatch, calls)
+    verdict = (
+        ModerationVerdict(category="in_scope", reason="moderation unavailable", failed_open=True)
+        if failed_open
+        else ModerationVerdict(category="irrelevant", reason="off topic")
+    )
+
+    async def _run():
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(verdict)
+        deps = FarmerContext(query="book an AI visit", session_id="s-open")
+        deps.set_moderation_task(done)
+        return await ai_mod.create_ai_call(SimpleNamespace(deps=deps), "159", "00002", "5058", TECH_ID, SPECIES)
+
+    out = asyncio.run(_run())
+    if failed_open:
+        assert calls["n"] == 1 and "T1" in out
+    else:
+        assert out == "This helpline only handles dairy farming and animal husbandry questions."
+        assert calls == {"n": 0, "reserve": 0}
+
+
 # ── canned caller copy ────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("lang,expected", [
