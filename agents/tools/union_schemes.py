@@ -69,7 +69,8 @@ async def get_union_scheme_data(ctx: RunContext[FarmerContext], scheme_name: str
     Args:
         scheme_name: Optional scheme the user named, in their own words
             ("cattle insurance", "Kisan Credit Card", "પાક વીમો"). Omit for the
-            farmer's full union scheme list.
+            farmer's union scheme list (names and one-line summaries when the
+            list is long; call again with a scheme_name for its details).
 
     Returns:
         A JSON-formatted string of scheme records, or a clear no-data message.

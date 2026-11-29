@@ -21,6 +21,7 @@ scheme discovery issues one concurrent request PER query instead. Same wall
 time, different words down each leg.
 """
 import asyncio
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -30,6 +31,7 @@ import httpx
 from app import log_context
 
 from agents.tools.telemetry import report_tool
+from agents.tools.models.union import UNION_NAME_ALIASES, UnionName
 from agents.tools.scheme_codes import resolve_scheme_code
 from app.config import settings
 from helpers.utils import get_logger
@@ -237,11 +239,11 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
         union_items = [it for it in union_items if _tag_map(it).get("union", "").lower() == u]
     vistaar_items = _items(results.get(VISTAAR_LEG))
 
-    out: list[dict] = []
+    union_out: list[dict] = []
     for it in union_items:
         d = it.get("descriptor", {})
         tags = _tag_map(it)
-        out.append({
+        union_out.append({
             "scheme_title": d.get("name"),
             "description": d.get("long_desc") or d.get("short_desc"),
             "union": tags.get("union"),
@@ -249,16 +251,18 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
             "source": tags.get("source"),
             "source_network": "amul-union",
         })
+    vistaar_out: list[dict] = []
     for it in vistaar_items:
         d = it.get("descriptor", {})
         tags = _tag_map(it)
-        out.append({
+        vistaar_out.append({
             "scheme_title": d.get("name"),
             "description": d.get("long_desc") or d.get("short_desc"),
             "category": tags.get("category"),
             "source": tags.get("source"),
             "source_network": "bharat-vistaar",
         })
+    out, notes = _fit_scheme_records(union_out, vistaar_out, query)
     # A leg that FAILED must never be reported as a leg that found nothing.
     # These two sentences are the whole point of reading `errors`.
     unavailable = [
@@ -279,8 +283,9 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
             )
         report_tool("no_result", "no scheme data returned")
         return "No scheme data was found on the network for this query."
-    import json
-    payload = json.dumps(out, ensure_ascii=False, indent=2)
+    payload = json.dumps(out, ensure_ascii=False)
+    if notes:
+        payload += "\n\nNOTE: " + " ".join(notes)
     if unavailable:
         payload += (
             "\n\nNOTE: " + " and ".join(unavailable) + " could not be reached for this "
@@ -288,6 +293,132 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
             "temporarily unavailable — do NOT state that no such schemes exist."
         )
     return payload
+
+
+# Scheme results go straight into the agent prompt. A Gujarati or generic query
+# matched every record on the union leg and returned the whole catalogue
+# (~210k chars), which overflowed Gemma's context (amul-oan-api#651). Results
+# under the budget are returned unchanged; only larger ones are narrowed.
+SCHEME_RESULT_MAX_CHARS = 12_000
+SCHEME_SUMMARY_CHARS = 140
+SCHEME_DESCRIPTION_MIN_CHARS = 500
+# Words that do not name a scheme: generic words, union names (the result is
+# already one union's), and the Gujarati for "scheme(s)", "about", "tell".
+_SCHEME_STOPWORDS = {
+    "the", "for", "and", "what", "which", "about", "any", "all", "list", "details",
+    "tell", "available", "scheme", "schemes", "yojana", "yojna", "yojanas", "milk",
+    "dairy", "union", "amul", "producer", "producers", "farmer", "farmers",
+    "benefit", "benefits", "cooperative", "society",
+    *(u.value for u in UnionName),
+    *UNION_NAME_ALIASES,
+    "યોજના", "યોજનાઓ", "યોજનાની", "યોજનાનો", "યોજનાઓની", "વિશે", "જણાવો", "માહિતી",
+}
+
+
+def _scheme_tokens(text: str | None) -> set[str]:
+    # \w alone splits Indic words at vowel signs, so Indic blocks are added.
+    words = re.findall(r"[\w\u0900-\u0DFF]+", (text or "").lower())
+    return {w for w in words if len(w) > 2 and w not in _SCHEME_STOPWORDS}
+
+
+def _token_hits(query: set[str], text: str | None) -> int:
+    """Query words found in text. English words also match on a 5-letter
+    prefix (insurance / insured); Indic words match whole only."""
+    words = _scheme_tokens(text)
+    return sum(
+        1 for q in query
+        if q in words
+        or (q.isascii() and len(q) >= 5 and any(w[:5] == q[:5] for w in words if len(w) >= 5))
+    )
+
+
+def _clip(text: str | None, limit: int, marker: str = "… (truncated)") -> str | None:
+    if not text or len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + marker
+
+
+def _scheme_size(records: list[dict]) -> int:
+    return len(json.dumps(records, ensure_ascii=False))
+
+
+def _fit_scheme_records(
+    union_out: list[dict], vistaar_out: list[dict], query: str | None
+) -> tuple[list[dict], list[str]]:
+    """Central (Vistaar) records first, then union ones; at most
+    SCHEME_RESULT_MAX_CHARS. Under the budget nothing is cut. Over it, union
+    schemes narrow to those the query names, else to a short list of names;
+    then descriptions are shortened, then union records dropped. Central records
+    are never dropped: that leg is asked only for a resolved scheme code, so
+    what it returns is the scheme asked about.
+    """
+    out = vistaar_out + union_out
+    if _scheme_size(out) <= SCHEME_RESULT_MAX_CHARS:
+        return out, []
+
+    notes: list[str] = []
+    q = _scheme_tokens(query)
+    matched: list[dict] = []
+    if q and union_out:
+        scored = [(_token_hits(q, r.get("scheme_title")), r) for r in union_out]
+        best = max(s for s, _ in scored)
+        if not best:
+            scored = [(_token_hits(q, r.get("description")), r) for r in union_out]
+            best = max(s for s, _ in scored)
+        if best:
+            matched = [r for s, r in scored if s == best]
+
+    if matched:
+        union_part = matched
+        if len(matched) < len(union_out):
+            notes.append(
+                f"Only the {len(matched)} union schemes that match the question are shown; "
+                f"the union has {len(union_out) - len(matched)} other schemes. To list them, "
+                "call get_union_scheme_data again without scheme_name."
+            )
+    else:
+        union_part = [
+            {
+                "scheme_title": r.get("scheme_title"),
+                "summary": _clip(r.get("description"), SCHEME_SUMMARY_CHARS, "…"),
+                "union": r.get("union"),
+                "category": r.get("category"),
+                "source_network": r.get("source_network"),
+            }
+            for r in union_out
+        ]
+        if union_out:
+            notes.append(
+                f"This is a short list of {len(union_out)} union schemes, not their details."
+                + (" None of their titles matched the scheme asked about." if q else "")
+                + " To give the details of one, call get_union_scheme_data again with"
+                " scheme_name set to its scheme_title."
+            )
+    out = vistaar_out + union_part
+
+    if _scheme_size(out) > SCHEME_RESULT_MAX_CHARS:
+        # Share what is left after everything but descriptions among them.
+        described = [r for r in out if r.get("description")]
+        bare = _scheme_size([{**r, "description": ""} for r in out])
+        share = max(
+            SCHEME_DESCRIPTION_MIN_CHARS,
+            (SCHEME_RESULT_MAX_CHARS - bare) // max(1, len(described)) - 20,
+        )
+        out = [
+            {**r, "description": _clip(r.get("description"), share)} if r.get("description") else r
+            for r in out
+        ]
+
+    dropped = 0
+    while len(out) > len(vistaar_out) and _scheme_size(out) > SCHEME_RESULT_MAX_CHARS:
+        out.pop()
+        dropped += 1
+    if dropped:
+        notes.append(
+            f"{dropped} more union schemes were left out to keep this result short; "
+            "ask for a specific scheme by name to see it."
+        )
+    return out, notes
 
 
 @dataclass(frozen=True)
