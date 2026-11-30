@@ -6,12 +6,13 @@ import uuid
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 
 from agents.tools.farmer import normalize_phone_to_mobile
-from app.auth.jwt_auth import get_current_user
+from app.auth.jwt_auth import VOICE_STATIC_TOKEN_AUTH, get_voice_user
 from app.config import settings
 from app.models.requests import VoiceRequest
 from app.routers.chat import ClosingStreamingResponse
 from app.services.voice import stream_voice_message
 from app.utils import _get_message_history, claim_session_request_ownership
+from app.voice import reply_language
 from app.voice.telemetry import RouteTimings
 from helpers.utils import get_logger
 
@@ -24,6 +25,12 @@ def _require_token_for_caller(user_info: dict, user_id: str, call_type: str | No
     """Refuse a token that cannot vouch for the ``user_id`` caller: an anonymous
     token never does. A token whose phone is not ``user_id``'s is refused with
     VOICE_REQUIRE_CALLER_MATCH on, and only logged with it off."""
+    if user_info.get("auth_type") == VOICE_STATIC_TOKEN_AUTH:
+        # The static token names no caller: only the listed ones may be served.
+        allowed = {normalize_phone_to_mobile(c) for c in settings.voice_static_token_callers.split(",") if c.strip()}
+        if normalize_phone_to_mobile(user_id) not in allowed - {""}:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token not accepted for this caller")
+        return
     sub = str(user_info.get("sub") or "")
     if user_info.get("anonymous") is True or sub.startswith("anon-"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Token not accepted for voice")
@@ -45,16 +52,28 @@ async def voice_endpoint(
     http_request: Request,
     background_tasks: BackgroundTasks,
     request: VoiceRequest = Depends(),
-    user_info: dict = Depends(get_current_user),
+    user_info: dict = Depends(get_voice_user),
 ):
     """
     Voice endpoint that streams responses back to the client.
-    Requires JWT authentication (Authorization: Bearer <token>).
+    Requires Authorization: Bearer <token>, a JWT or the static voice token.
     session_id is used for message history and Langfuse Sessions: same ID groups all agent runs for one conversation.
+
+    A static-token request gets the marker contract: the reply language is read
+    from the caller's words each turn (app/voice/reply_language.py), the stream
+    starts with ``<lang:CODE> `` and is plain text chunked on whitespace.
     """
     _require_token_for_caller(user_info, request.user_id, request.call_type)
     started_at = time.perf_counter()
     session_id = request.session_id or str(uuid.uuid4())
+    source_lang, target_lang, lang_marker = request.source_lang, request.target_lang, None
+    if user_info.get("auth_type") == VOICE_STATIC_TOKEN_AUTH:
+        lang = await reply_language.resolve(session_id, request.query or "", request.source_lang)
+        source_lang, target_lang, lang_marker = lang.source, lang.code, lang.code
+        logger.info(
+            "Voice reply language - session_id: %s, reply_lang: %s, source: %s, reason: %s, changed: %s",
+            session_id, lang.code, lang.source, lang.reason, lang.changed,
+        )
     # No caller phone or words in the log: only whether there is a caller, and the query's length.
     logger.info(
         "Voice request received - session_id: %s, has_user_id: %s, source_lang: %s, target_lang: %s, "
@@ -87,8 +106,8 @@ async def voice_endpoint(
         stream_voice_message(
             query=request.query,
             session_id=session_id,
-            source_lang=request.source_lang,
-            target_lang=request.target_lang,
+            source_lang=source_lang,
+            target_lang=target_lang,
             user_id=request.user_id,
             history=history,
             user_info=user_info,
@@ -104,6 +123,8 @@ async def voice_endpoint(
                 history_load_ms=history_load_ms,
                 history_messages=len(history),
             ),
+            lang_marker=lang_marker,
         ),
-        media_type="text/event-stream",
+        media_type="text/plain; charset=utf-8" if lang_marker else "text/event-stream",
+        headers={"X-Accel-Buffering": "no"} if lang_marker else None,
     )

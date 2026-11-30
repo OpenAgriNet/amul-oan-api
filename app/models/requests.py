@@ -31,8 +31,9 @@ class ChatRequest(BaseChatRequest):
 
 
 class VoiceRequest(BaseChatRequest):
-    # Voice only supports Gujarati/English end to end.
-    source_lang: Literal['gu', 'en'] = Field('gu', description="Source language code (gu=Gujarati, en=English)")
+    # Raya sends gu or en; a static-token caller also hi, mr or kn, and its reply
+    # language is read from the words each turn (app/voice/reply_language.py).
+    source_lang: Literal['gu', 'en', 'hi', 'mr', 'kn'] = Field('gu', description="Source language code (gu, en, hi, mr, kn)")
     provider: Optional[Literal['RAYA']] = Field(None, description="Provider for the voice service - can be RAYA or None")
     process_id: Optional[str] = Field(None, description="Process ID for tracking and hold messages")
     call_type: Literal['inbound', 'outbound'] = Field(

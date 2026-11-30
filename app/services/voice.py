@@ -33,6 +33,7 @@ from app.turn.types import (
 )
 from app.utils import SessionRequestOwner, release_session_request_ownership
 from app.voice import duplicates
+from app.voice import reply_language
 from app.voice import outbound as _outbound
 from app.voice.agent_input import voice_agent_input
 from app.voice.background import voice_background
@@ -101,6 +102,7 @@ async def stream_voice_message(
     http_request: Optional[Request],
     background_tasks: BackgroundTasks,
     route: Optional[RouteTimings] = None,
+    lang_marker: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """The voice transport's adapter over ``run_turn``.
 
@@ -110,6 +112,11 @@ async def stream_voice_message(
     however the turn ends. An answer the agent gave is kept for a moment, and a
     request with the same words in that moment is given it again
     (``app/voice/duplicates.py``).
+
+    With ``lang_marker`` (a reply language code), the stream opens with its
+    ``<lang:CODE> `` marker and the words follow in chunks that end on
+    whitespace. The marker is the transport's: it is not in the turn, so not in
+    history, translation, telemetry or the answer kept for a repeat.
     """
     call_type = _outbound.normalize_call_type(call_type)
     target = (target_lang or "gu").strip().lower()
@@ -168,6 +175,9 @@ async def stream_voice_message(
             ),
         )
         heard: list[str] = []
+        pending = ""  # with a marker: the words after the last whitespace, not yet sent
+        if lang_marker:
+            yield reply_language.marker(lang_marker)
         # aclosing: a hang-up closes the turn now, so it records the disconnect
         # and releases the session rather than waiting for the event loop.
         async with aclosing(turn_stream) as emissions:
@@ -178,9 +188,14 @@ async def stream_voice_message(
                     # Rendering failed: the turn failed, the caller did not leave.
                     await emissions.athrow(exc)
                     raise
+                if lang_marker:
+                    chunks, pending = _on_whitespace(chunks, pending, raw=getattr(emission, "raw", False))
                 heard.extend(chunks)
                 for chunk in chunks:
                     yield chunk
+        if pending:
+            heard.append(pending)
+            yield pending
         if telemetry is not None and telemetry.outcome == "success":
             await duplicates.remember_answer(session_id, query, heard)
     finally:
@@ -193,6 +208,16 @@ async def stream_voice_message(
                 owner.epoch,
                 released,
             )
+
+
+def _on_whitespace(chunks: tuple[str, ...], pending: str, *, raw: bool) -> tuple[tuple[str, ...], str]:
+    """``chunks`` re-cut to end on whitespace: (what to send now, what is held).
+    A raw chunk (the hang-up token) is sent whole, after what was held."""
+    if raw:
+        return tuple(c for c in (pending, *chunks) if c), ""
+    text = pending + "".join(chunks)
+    cut = max(text.rfind(" "), text.rfind("\n")) + 1
+    return ((text[:cut],) if cut else ()), text[cut:]
 
 
 def _render_voice_emission(emission: Emission, target_lang: str) -> tuple[str, ...]:
