@@ -953,40 +953,50 @@ class ExecutionContext:
 
         async def raw(tier: ExecutionTarget) -> AsyncIterator[Any]:
             activity_signaled = False
-            async with agent.iter(
-                user_prompt=prompt,
-                message_history=message_history,
-                deps=deps,
-                usage_limits=usage_limits,
-                model=tier.handle,
-                **tier.agent_settings(max_output_ceiling),
-            ) as agent_run:
-                async for node in agent_run:
-                    if type(node).__name__ != "ModelRequestNode":
-                        continue
-                    # One model response: a block it leaves open ends with it.
-                    thinking = ThinkingFilter()
-                    async with node.stream(agent_run.ctx) as request_stream:
-                        async for event in request_stream:
-                            if not activity_signaled:
-                                activity_signaled = True
-                                yield AGENT_ACTIVITY
-                            event_type = type(event).__name__
-                            text = None
-                            if event_type == "PartStartEvent" and type(event.part).__name__ == "TextPart":
-                                text = event.part.content
-                            elif event_type == "PartDeltaEvent" and type(event.delta).__name__ == "TextPartDelta":
-                                text = event.delta.content_delta
-                            if text:
-                                text = thinking.feed(text)
+            staged_ui = [ui for name in ("_milk_ui", "_booking_ui", "_selector_ui") if (ui := getattr(deps, name, None)) is not None]
+            for ui in staged_ui:
+                ui.request = None
+            completed = False
+            try:
+                async with agent.iter(
+                    user_prompt=prompt,
+                    message_history=message_history,
+                    deps=deps,
+                    usage_limits=usage_limits,
+                    model=tier.handle,
+                    **tier.agent_settings(max_output_ceiling),
+                ) as agent_run:
+                    async for node in agent_run:
+                        if type(node).__name__ != "ModelRequestNode":
+                            continue
+                        # One model response: a block it leaves open ends with it.
+                        thinking = ThinkingFilter()
+                        async with node.stream(agent_run.ctx) as request_stream:
+                            async for event in request_stream:
+                                if not activity_signaled:
+                                    activity_signaled = True
+                                    yield AGENT_ACTIVITY
+                                event_type = type(event).__name__
+                                text = None
+                                if event_type == "PartStartEvent" and type(event.part).__name__ == "TextPart":
+                                    text = event.part.content
+                                elif event_type == "PartDeltaEvent" and type(event.delta).__name__ == "TextPartDelta":
+                                    text = event.delta.content_delta
                                 if text:
-                                    yield text
-                    rest = thinking.flush()
-                    if rest:
-                        yield rest
-                result_messages = agent_run.result.new_messages()
-                strip_thinking_from_messages(result_messages)
-                new_messages.extend(result_messages)
+                                    text = thinking.feed(text)
+                                    if text:
+                                        yield text
+                        rest = thinking.flush()
+                        if rest:
+                            yield rest
+                    result_messages = agent_run.result.new_messages()
+                    strip_thinking_from_messages(result_messages)
+                    new_messages.extend(result_messages)
+                completed = True
+            finally:
+                if not completed:
+                    for ui in staged_ui:
+                        ui.request = None
 
         async with aclosing(self.stream_adapter(Step.AGENT, raw)) as chunks:
             async for chunk in chunks:
