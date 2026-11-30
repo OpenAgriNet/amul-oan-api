@@ -543,18 +543,24 @@ async def _attempt_events(
     The event is returned unchanged, including ``AGENT_ACTIVITY``. The common
     walker owns commit state and decides whether an event is externally visible.
 
-    ``_drain`` closes ``source`` itself, in its own task, however it ends. A
-    cancel usually lands while it waits on ``queue.put`` (the model is faster
-    than the caller), and ``async for`` does not close the iterator it leaves.
-    ``source`` was then left suspended with its HTTP response open, for the
-    garbage collector to close in another task, which fails inside pydantic-ai
-    (cancel scope and context token errors): the response was never closed and
-    its pooled connection stayed checked out for the life of the process.
-    ``_DRAINS`` keeps the task reachable, so a caller that drops this generator
-    unclosed cannot send ``source`` to the collector with it; collecting this
-    generator cancels the task, which then closes ``source`` itself.
+    The queue is unbounded: it holds at most one answer (a few KB), so the
+    model is read at its own speed and its request and pooled connection are
+    released when it finishes, not when the slowest caller (a sentence-batch
+    translation) has caught up.
+
+    ``_drain`` closes ``source`` itself, in its own task, however it ends.
+    ``async for`` does not close the iterator it leaves, and when the queue
+    was bounded a cancel usually landed while ``_drain`` waited on
+    ``queue.put``, outside ``source``. ``source`` was then left suspended with
+    its HTTP response open, for the garbage collector to close in another
+    task, which fails inside pydantic-ai (cancel scope and context token
+    errors): the response was never closed and its pooled connection stayed
+    checked out for the life of the process. ``_DRAINS`` keeps the task
+    reachable, so a caller that drops this generator unclosed cannot send
+    ``source`` to the collector with it; collecting this generator cancels the
+    task, which then closes ``source`` itself.
     """
-    queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+    queue: asyncio.Queue = asyncio.Queue()
     _CHUNK, _END, _ERR = 0, 1, 2
 
     async def _drain() -> None:
