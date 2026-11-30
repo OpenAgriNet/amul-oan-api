@@ -122,3 +122,14 @@ def test_chunks_end_on_whitespace():
     sent, held = _on_whitespace(("ve her water. Dri",), held, raw=False)
     assert (sent, held) == (("Give her water. ",), "Dri")
     assert _on_whitespace(("<END>",), held, raw=True) == (("Dri", "<END>"), "")
+
+
+@pytest.mark.parametrize("first, second", [("हैं।", "कृपया"), ("करा.", "जर"), ("হয়।", "যদি"), ("ਹੈ।", "ਕਿਰਪਾ")])
+def test_a_translated_sentence_after_a_full_stop_starts_with_a_space(first, second):
+    from types import SimpleNamespace
+
+    from app.voice.sink import VoiceSink
+
+    sink = SimpleNamespace(_last_emitted_sig_char=None)
+    assert VoiceSink._prepare_translated_emit(sink, first) == first
+    assert VoiceSink._prepare_translated_emit(sink, second) == " " + second
