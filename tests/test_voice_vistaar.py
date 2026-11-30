@@ -20,8 +20,7 @@ from agents.voice.tools import vistaar as voice_vistaar
 from app.config import settings
 from helpers.utils import get_prompt
 
-VARIANTS = ["voice_system_translation_pipeline_en", "voice_system_translation_pipeline_gemma4_en",
-            "voice_system_translation_pipeline_gpt5_1_en"]
+VARIANTS = ["voice_system_translation_pipeline_en"]
 PROMPT_CONTEXT = {
     "loan_max_amount": "10,000",
     "loan_interest_rate_pct": "7",

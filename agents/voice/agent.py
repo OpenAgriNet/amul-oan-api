@@ -13,15 +13,11 @@ logger = get_logger(__name__)
 
 load_dotenv()
 
-# Selectable prompt variants. Set VOICE_AGENT_PROMPT_VERSION, or voice's pipeline
-# settings (agent_prompt_version), to switch.
-#   mixed    — the current, accreted prompt (default; legacy tests pin this one)
-#   gpt-5.1  — variant tuned to the GPT-5.1 prompting guide
-#   gemma4   — variant tuned to the Gemma 4 prompting guide
+# Voice has one system prompt. VOICE_AGENT_PROMPT_VERSION and voice's pipeline
+# setting agent_prompt_version still accept "mixed", its historical name, so a
+# config that sets it keeps loading; anything else logs a warning and uses it.
 VOICE_PROMPT_VARIANTS = {
     "mixed": "voice_system_translation_pipeline_en",
-    "gpt-5.1": "voice_system_translation_pipeline_gpt5_1_en",
-    "gemma4": "voice_system_translation_pipeline_gemma4_en",
 }
 DEFAULT_VOICE_PROMPT_VERSION = "mixed"
 
@@ -81,21 +77,8 @@ voice_agent_signed_in = _build_voice_agent(
     [*BASE_TOOLS, *SIGNED_IN_FARMER_TOOLS],
 )
 
-# Voice's pipeline settings load after this module, so a prompt version they name
-# that differs from the one above gets its own pair, built on first use.
-_agents_by_prompt: dict = {}
-
 
 def voice_agents(version: Optional[str] = None) -> tuple[Agent, Agent]:
-    """(voice_agent, voice_agent_signed_in) on a prompt version; None keeps
-    VOICE_AGENT_PROMPT_VERSION's, the pair above."""
-    prompt_name = _resolve_voice_prompt_name(version) if version else VOICE_SYSTEM_PROMPT_NAME
-    if prompt_name == VOICE_SYSTEM_PROMPT_NAME:
-        return voice_agent, voice_agent_signed_in
-    if prompt_name not in _agents_by_prompt:
-        instructions = _render_voice_prompt(prompt_name)
-        _agents_by_prompt[prompt_name] = (
-            _build_voice_agent("Voice Agent", BASE_TOOLS, instructions),
-            _build_voice_agent("Voice Agent Signed In", [*BASE_TOOLS, *SIGNED_IN_FARMER_TOOLS], instructions),
-        )
-    return _agents_by_prompt[prompt_name]
+    """(voice_agent, voice_agent_signed_in). There is one voice prompt, so
+    ``version`` (voice's agent_prompt_version setting) gets the same pair."""
+    return voice_agent, voice_agent_signed_in

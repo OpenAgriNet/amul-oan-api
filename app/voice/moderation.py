@@ -106,20 +106,22 @@ def _moderation_client_and_model(execution: ExecutionContext) -> tuple[AsyncOpen
     VOICE_MODERATION_PROVIDER governs the tier independent of session variant:
     openai -> the managed tier; else -> the OSS (vLLM) tier. The provider label
     is preserved exactly."""
-    variant = "legacy" if _MODERATION_PROVIDER == "openai" else "oss"
-    mt = _moderation_tier(execution, variant)
+    mt = _moderation_tier(execution, _legacy_profile_name())
     return mt.handle, mt.model_name, ("openai" if _MODERATION_PROVIDER == "openai" else "vllm")
 
 
-def _legacy_requested_model(tier: str) -> str:
+def _legacy_profile_name() -> str:
+    return "legacy" if _MODERATION_PROVIDER == "openai" else "oss"
+
+
+def _legacy_requested_model(execution: ExecutionContext) -> Optional[str]:
     """The model the legacy path reports when its client could not be built: the
-    pretranslation model moderation shares, from the same env and defaults as
-    voice-oan-api's translation.py."""
-    if tier == "oss":
-        return os.getenv("OSS_PRETRANSLATION_MODEL", os.getenv("OSS_LLM_MODEL_NAME", "gemma-4-31b-it"))
-    provider = os.getenv("PRETRANSLATION_PROVIDER", os.getenv("LLM_PROVIDER", "openai")).lower()
-    default = os.getenv("LLM_MODEL_NAME", "gemma-4-31b-it") if provider == "vllm" else "gpt-5.1"
-    return os.getenv("PRETRANSLATION_MODEL", os.getenv("OPENAI_PRETRANSLATION_MODEL", default))
+    one _moderation_client_and_model would have called, the moderation tier's model
+    in the pipeline config. None when the config has no such tier."""
+    try:
+        return _moderation_tier(execution, _legacy_profile_name()).model_name
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -458,7 +460,7 @@ async def _check_moderation_legacy(
     fails OPEN. Used when the pipeline's ``fallback_enabled`` is false."""
     requested_tier = "oss" if _MODERATION_PROVIDER != "openai" else "managed"
     requested_provider = "vllm" if requested_tier == "oss" else "openai"
-    requested_model = _legacy_requested_model(requested_tier)
+    requested_model = _legacy_requested_model(execution)
     attempts: list[dict[str, object]] = [
         {
             "tier": requested_tier,
