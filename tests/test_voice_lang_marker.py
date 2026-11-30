@@ -28,9 +28,11 @@ TOKEN = "static-test-token"
         ("गाय दूध", "mr", "mr"),  # Devanagari with no telling words keeps Marathi
         ("ok", "hi", "hi"),  # too little to tell: the call's language stands
         ("5", None, "gu"),  # nothing kept: the source_lang sent
+        ("আমার কটা গরু আছে", "gu", "bn"),
+        ("ਮੇਰੇ ਕੋਲ ਕਿੰਨੇ ਪਸ਼ੂ ਹਨ", "gu", "pa"),
     ],
 )
-def test_reply_language(text, kept, expected):
+def test_the_fallback_reply_language(text, kept, expected):
     assert reply_language.decide(text, kept, "gu").code == expected
 
 
@@ -58,6 +60,12 @@ def static_client(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(ai, "get_farmer_data_cached_only", _no_farmer)
     monkeypatch.setattr(ai, "enqueue_farmer_refresh", _no_farmer)
     monkeypatch.setattr(reply_language, "redis_client", _Redis())
+    model = {"code": None}  # what the identification answers; None = it failed
+
+    async def _identify(*_a):
+        return model["code"]
+
+    monkeypatch.setattr(reply_language, "identify", _identify)
     monkeypatch.setattr(settings, "voice_static_bearer_token", TOKEN)
     monkeypatch.setattr(settings, "voice_static_token_callers", "5550000001")
     app = FastAPI()
@@ -69,6 +77,7 @@ def static_client(world, monkeypatch):  # noqa: F811
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         return client.get("/voice/", params=params, headers=headers)
 
+    ask.model = model
     return ask
 
 
@@ -91,6 +100,18 @@ def test_the_marker_comes_first_and_stays_out_of_history(static_client, world): 
 def test_the_language_is_kept_for_a_turn_that_does_not_tell(static_client):
     assert static_client("please answer in English from now").text.startswith("<lang:en> ")
     assert static_client("ok").text.startswith("<lang:en> ")
+
+
+def test_the_model_names_the_language_and_a_failed_call_falls_back(static_client):
+    static_client.model["code"] = "pa"
+    assert static_client("How many animals do I have").text.startswith("<lang:pa> ")
+    static_client.model["code"] = None  # failed: the words decide, as English
+    assert static_client("How many animals do I have").text.startswith("<lang:en> ")
+
+
+@pytest.mark.parametrize("raw, code", [("hi", "hi"), (" Mr.\n", "mr"), ("bn", "bn"), ("none", None), ("", None)])
+def test_a_code_is_read_from_the_model_text(raw, code):
+    assert reply_language.parse_code(raw) == code
 
 
 def test_chunks_end_on_whitespace():

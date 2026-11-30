@@ -57,6 +57,7 @@ from app.model_boundary_capture import boundary_capture_context
 from app.turn.types import AgentInput, AgentInputStep, ClassifierResult, Pretranslated, StalenessCheck, Turn
 from app.utils import history_ttl, trim_history, update_message_history
 from app.voice import outbound as _outbound
+from app.services.translation import LANG_NAMES
 from app.voice.classifiers import TELEPHONY_TERMINATE_CALL_TOKEN, RenderForCaller, _canned_for_caller
 from app.voice.farmer import (
     _build_ai_technician_summary,
@@ -91,6 +92,15 @@ def _runtime_context_message(deps: FarmerContext) -> str:
     if deps.farmer_unions:
         lines.append(f"- Farmer unions: {', '.join(deps.farmer_unions)}")
     lines.append("- Core loop language: English")
+    reply_lang = (deps.target_lang or "").strip().lower()
+    if reply_lang not in ("", "gu", "en", "gujarati", "english"):
+        # Only a caller that switches language gets here (app/voice/reply_language.py).
+        name = LANG_NAMES.get(reply_lang, reply_lang)
+        lines.append(
+            f"- The caller hears your answer in {name}: the system translates it. If they ask to talk in "
+            f"a language, it is already done; answer their question, or ask how you can help. Never say "
+            f"you can only answer in English."
+        )
     # Keyed on resolved identity, not on signed_in: a signed-in caller whose
     # lookup timed out has no usable identity, and this line used to promise
     # farmer-data tools on exactly those turns (issue #282).
