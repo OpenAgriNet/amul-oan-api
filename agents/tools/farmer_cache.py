@@ -591,7 +591,7 @@ async def _revalidate_stale_read(
                 refreshed.lookupStatus,
             )
             return refreshed
-        logger.warning(
+        logger.info(
             "Farmer cache read: cold_fetch_fallback_stale phone_hash=%s lookup_status=%s",
             phone_hash,
             envelope.lookupStatus,
@@ -687,7 +687,7 @@ async def refresh_farmer_data_bounded(
     try:
         return await asyncio.wait_for(asyncio.shield(fetch), timeout=timeout)
     except asyncio.TimeoutError:
-        logger.warning(
+        logger.info(
             "Cold farmer fetch exceeded %.1fs for phone hash %s...; finishing it in the background",
             timeout,
             _cache_key(phone)[:8],
