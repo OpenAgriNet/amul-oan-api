@@ -6,6 +6,8 @@ import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from agents.tools.models.ai_call import BookingOutcome
+from agents.tools.models.listings import CattleFilters, FodderFilters
 
 MAX_BODY_BYTES = 256 * 1024
 MAX_TEXT_BYTES = 16 * 1024
@@ -64,12 +66,59 @@ class ConfirmAction(ActionBase):
     value: ConfirmValue
 
 
-UIAction = Annotated[ChoiceAction | DateAction | ConfirmAction, Field(discriminator="kind")]
+class ListingFiltersValue(WireModel):
+    source: Literal["cattle", "fodder"]
+    filters: CattleFilters | FodderFilters
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_source_filters(cls, value):
+        if isinstance(value, dict) and value.get("source") in ("cattle", "fodder"):
+            model = CattleFilters if value["source"] == "cattle" else FodderFilters
+            value = {**value, "filters": model.model_validate(value.get("filters", {}))}
+        return value
+
+    @model_validator(mode="after")
+    def matching_source(self):
+        expected = CattleFilters if self.source == "cattle" else FodderFilters
+        if not isinstance(self.filters, expected):
+            raise ValueError("filters must match the listing source")
+        return self
+
+
+class ListingFiltersAction(ActionBase):
+    kind: Literal["listing_filters"]
+    value: ListingFiltersValue
+
+
+class OpenListingValue(WireModel):
+    listing_ref: Identifier
+
+
+class OpenListingAction(ActionBase):
+    kind: Literal["open_listing"]
+    value: OpenListingValue
+
+
+UIAction = Annotated[ChoiceAction | DateAction | ConfirmAction | ListingFiltersAction | OpenListingAction, Field(discriminator="kind")]
 
 
 class ChangeAccount(WireModel):
     kind: Literal["change_milk_account"]
     state_revision: Annotated[int, Field(ge=0, le=9007199254740991)]
+
+
+class BookingCommand(WireModel):
+    kind: Literal["edit_ai_booking", "cancel_ai_booking"]
+    workflow_id: Identifier
+    state_revision: Annotated[int, Field(ge=0, le=9007199254740991)]
+    field: Literal["technician", "species"] | None = None
+
+    @model_validator(mode="after")
+    def edit_field(self):
+        if (self.kind == "edit_ai_booking") != (self.field is not None):
+            raise ValueError("only an edit requires a field")
+        return self
 
 
 class RequestProps(WireModel):
@@ -81,7 +130,7 @@ class RequestProps(WireModel):
     user_id: Annotated[str, Field(max_length=128)] = "anonymous"
     persona: Literal["farmer", "doctor"] | None = None
     ui_action: UIAction | None = None
-    command: ChangeAccount | None = None
+    command: Annotated[ChangeAccount | BookingCommand, Field(discriminator="kind")] | None = None
 
 
 class UserMessage(WireModel):
@@ -120,6 +169,7 @@ class Option(WireModel):
     id: str
     label: str
     description: str | None
+    search_terms: list[str] = Field(default_factory=list)
 
 
 class Account(WireModel):
@@ -177,7 +227,8 @@ class ComponentBase(WireModel):
 
 class ChoiceComponent(ComponentBase):
     kind: Literal["choice"]
-    purpose: Literal["milk_account"]
+    purpose: Literal["milk_account", "ai_technician", "ai_species", "mandi_location", "scheme"]
+    searchable: bool = False
     options: list[Option]
     selected: ChoiceValue | None
 
@@ -202,7 +253,79 @@ class ChartComponent(ComponentBase):
     data: MilkResult
 
 
-Component = Annotated[ChoiceComponent | DateComponent | ChartComponent, Field(discriminator="kind")]
+class BookingSummary(WireModel):
+    account_label: str
+    technician: Option
+    species: Literal["cow", "buffalo"]
+    species_label: str
+
+
+class ConfirmComponent(ComponentBase):
+    kind: Literal["confirm"]
+    purpose: Literal["ai_booking"]
+    summary: BookingSummary
+    selected: ConfirmValue | None
+    outcome: BookingOutcome | None = None
+
+
+class ListingFact(WireModel):
+    key: str
+    value: str | int | float | bool
+
+
+class ListingCard(WireModel):
+    listing_ref: str
+    listing_number: int | None = None
+    title: str
+    facts: list[ListingFact]
+
+
+class ListingFilter(WireModel):
+    name: str
+    kind: Literal["text", "number", "select"]
+    options: list[str] = Field(default_factory=list)
+    minimum: float | None = None
+    maximum: float | None = None
+    unit: str | None = None
+
+
+class ListingCollection(ComponentBase):
+    kind: Literal["listing_collection"]
+    purpose: Literal["cattle", "fodder"]
+    filters: CattleFilters | FodderFilters
+    filter_definitions: list[ListingFilter]
+    cards: list[ListingCard]
+    displayed_count: int
+    match_count: int | None
+    source_total: int | None
+    elsewhere_count: int | None
+    source_status: str
+    notice: str | None
+    fetched_at: float | None
+    stale: bool
+
+
+class ListingSeller(WireModel):
+    name: str | None = None
+    mobile: str | None = None
+
+
+class ListingDetail(ComponentBase):
+    kind: Literal["listing_detail"]
+    purpose: Literal["cattle", "fodder"]
+    status: Literal["submitted", "expired"]
+    collection_id: str
+    listing_ref: str
+    title: str
+    facts: list[ListingFact]
+    seller: ListingSeller | None
+    source_status: str
+    notice: str | None
+    fetched_at: float | None
+    stale: bool
+
+
+Component = Annotated[ChoiceComponent | DateComponent | ChartComponent | ConfirmComponent | ListingCollection | ListingDetail, Field(discriminator="kind")]
 
 
 class UIState(WireModel):
