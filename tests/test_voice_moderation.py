@@ -172,9 +172,10 @@ def test_legacy_moderation_fails_open_when_client_build_raises(_legacy, monkeypa
     assert v.category == "in_scope" and not v.rejected and v.failed_open
 
 
-def test_legacy_client_failure_reports_the_model_it_meant_to_use(_legacy, monkeypatch):
-    monkeypatch.setattr(mod, "_MODERATION_PROVIDER", "vllm")
-    monkeypatch.setenv("OSS_PRETRANSLATION_MODEL", "gemma-moderation")
+@pytest.mark.parametrize("provider, tier, label, model", [("vllm", "oss", "vllm", "gemma"), ("openai", "managed", "openai", "gpt")])
+def test_legacy_client_failure_reports_the_model_it_meant_to_use(_legacy, monkeypatch, provider, tier, label, model):
+    """The model reported is the config tier's, the one the client would have called."""
+    monkeypatch.setattr(mod, "_MODERATION_PROVIDER", provider)
 
     def _boom(execution):
         raise ValueError("no client")
@@ -182,7 +183,7 @@ def test_legacy_client_failure_reports_the_model_it_meant_to_use(_legacy, monkey
     monkeypatch.setattr(mod, "_moderation_client_and_model", _boom)
 
     v = _check("hi", execution=_legacy)
-    assert (v.requested_tier, v.requested_provider, v.requested_model) == ("oss", "vllm", "gemma-moderation")
+    assert (v.requested_tier, v.requested_provider, v.requested_model) == (tier, label, model)
     assert v.actual_tier == "failed"
 
 
