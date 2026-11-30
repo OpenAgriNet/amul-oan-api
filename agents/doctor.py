@@ -1,7 +1,6 @@
 from pydantic_ai import Agent, RunContext, Tool
 from pydantic_ai.settings import ModelSettings
 
-from agents.agrinet import _agrinet_max_output_tokens
 from agents.deps import FarmerContext
 from agents.tools.doctor_search import doctor_search_documents
 from agents.tools.telemetry import reporting
@@ -10,10 +9,15 @@ from app.config import get_config_value, settings
 
 
 def _doctor_max_output_tokens() -> int:
+    """The doctor persona's own output limit. It shares the agent's tiers, so a
+    tier's max_output_tokens applies to it too, never above this."""
     override = str(get_config_value("DOCTOR_MAX_TOKENS", ""))
     if override.isdigit():
         return int(override)
-    return min(_agrinet_max_output_tokens(), 1200)
+    return 1200
+
+
+DOCTOR_MAX_OUTPUT_TOKENS = _doctor_max_output_tokens()
 
 
 def _doctor_request_limit() -> int:
@@ -47,7 +51,7 @@ doctor_agent = Agent(
     tools=DOCTOR_TOOLS,
     end_strategy="exhaustive",
     model_settings=ModelSettings(
-        max_tokens=_doctor_max_output_tokens(),
+        max_tokens=DOCTOR_MAX_OUTPUT_TOKENS,
         parallel_tool_calls=False,
         request_limit=_doctor_request_limit(),
     ),

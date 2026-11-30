@@ -407,6 +407,9 @@ class AgentInput:
     observe: Callable[[], AbstractContextManager[Any]] = nullcontext
     #: pydantic-ai ``UsageLimits`` for the run, or None for the agent's own.
     usage_limits: Any = None
+    #: A limit of the agent's own that the serving tier's output cap never
+    #: exceeds (the doctor persona's), or None.
+    max_output_ceiling: Optional[int] = None
     #: Given the agent's new messages, a raw line to say after its answer, or
     #: None. Voice's hangs up when the agent said the conversation is closing.
     closing_line: Optional[Callable[[Sequence[ModelMessage]], Optional[str]]] = None

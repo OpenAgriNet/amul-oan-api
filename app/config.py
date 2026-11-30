@@ -524,8 +524,6 @@ class Settings(BaseSettings):
     managed_max_concurrency: int = 64
     chat_history_max_tokens: Optional[int] = None
     chat_history_max_tokens_vllm_gemma: int = 10000
-    agrinet_max_tokens: Optional[int] = None
-    agrinet_max_tokens_vllm_gemma: int = 2048
     doctor_max_tokens: Optional[int] = None
     doctor_request_limit: int = 10
 
