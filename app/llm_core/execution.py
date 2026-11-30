@@ -193,6 +193,24 @@ class ExecutionTarget:
     def ttft(self) -> Optional[float]:
         return self.tier.ttft_ms / 1000.0 if self.tier.ttft_ms is not None else None
 
+    def max_output_tokens(self, default: Optional[int]) -> Optional[int]:
+        """The output cap of a call this tier serves: the tier's ``max_output_tokens``,
+        else the call site's ``default`` (None: the call sends no cap)."""
+        cap = self.tier.max_output_tokens
+        return default if cap is None else cap
+
+    def agent_settings(self, ceiling: Optional[int] = None) -> dict[str, Any]:
+        """Run kwargs that put this tier's cap on a pydantic-ai agent run, as the
+        run's ``max_tokens`` (run settings override the agent's own). Empty when the
+        tier sets no cap, so the agent's own ``max_tokens`` applies as before.
+        ``ceiling`` is a limit of the caller's own that the cap never exceeds."""
+        cap = self.tier.max_output_tokens
+        if cap is None:
+            return {}
+        if ceiling is not None:
+            cap = min(cap, ceiling)
+        return {"model_settings": {"max_tokens": cap}}
+
     @property
     def admission(self) -> AdmissionPolicy:
         if self.tier.admission is not AdmissionPolicy.AUTO:
@@ -878,7 +896,9 @@ class ExecutionContext:
     async def run(self, step: Step, agent: Any, prompt: str, **run_kwargs: Any) -> Any:
         return await self.run_adapter(
             step,
-            lambda target: agent.run(prompt, model=target.handle, **run_kwargs),
+            lambda target: agent.run(
+                prompt, model=target.handle, **target.agent_settings(), **run_kwargs
+            ),
         )
 
     async def stream_adapter(
@@ -921,8 +941,12 @@ class ExecutionContext:
         deps: Any,
         new_messages: list,
         usage_limits: Any = None,
+        max_output_ceiling: Optional[int] = None,
     ) -> AsyncIterator[str]:
-        """Stream Agent text, committing on its first model activity event."""
+        """Stream Agent text, committing on its first model activity event.
+
+        Each attempt runs with its own tier's output cap (``max_output_ceiling``
+        bounds it: the doctor persona's limit)."""
 
         async def raw(tier: ExecutionTarget) -> AsyncIterator[Any]:
             activity_signaled = False
@@ -932,6 +956,7 @@ class ExecutionContext:
                 deps=deps,
                 usage_limits=usage_limits,
                 model=tier.handle,
+                **tier.agent_settings(max_output_ceiling),
             ) as agent_run:
                 async for node in agent_run:
                     if type(node).__name__ != "ModelRequestNode":

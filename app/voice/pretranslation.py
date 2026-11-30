@@ -426,6 +426,10 @@ def _build_openai_pretranslation_messages(
     ]
 
 
+#: Voice pretranslation's output cap when its tier sets no max_output_tokens.
+PRETRANSLATION_MAX_OUTPUT_TOKENS = 1024
+
+
 async def _create_pretranslation_response(
     client: AsyncOpenAI,
     model: str,
@@ -481,7 +485,7 @@ async def _translate_to_english_pretranslation(
     label: str,
     translation_provider_label: str,
     extra_metadata: Optional[dict] = None,
-    max_tokens: int = 1024,
+    max_tokens: int = PRETRANSLATION_MAX_OUTPUT_TOKENS,
     conversation: Optional[Sequence[tuple[str, str]]] = None,
     call_context: str = "",
 ) -> str:
@@ -593,6 +597,7 @@ async def _pretranslate_on(
             label="OSS vLLM",
             translation_provider_label="vllm",
             extra_metadata={"pipeline_profile": pipeline_profile or "oss"},
+            max_tokens=target.max_output_tokens(PRETRANSLATION_MAX_OUTPUT_TOKENS),
             conversation=conversation,
             call_context=call_context,
         )
@@ -603,6 +608,7 @@ async def _pretranslate_on(
         model=target.model_name,
         label="OpenAI",
         translation_provider_label=target.provider,
+        max_tokens=target.max_output_tokens(PRETRANSLATION_MAX_OUTPUT_TOKENS),
         conversation=conversation,
         call_context=call_context,
     )

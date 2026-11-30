@@ -232,7 +232,7 @@ def test_unfamiliar_domain_disables_unwritable_chat_grammar(domain, template):
     from app.services import translation as tr
 
     text = template.format(domain)
-    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True))
+    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default)
     with tr.translation_channel('chat'):
         request = tr._script_only_request(tier, 'instruction', text, 'gujarati', 2048)
     assert request.grammar is None, text
@@ -250,7 +250,7 @@ def test_unfamiliar_domain_disables_unwritable_chat_grammar(domain, template):
 def test_ordinary_prose_and_invalid_domains_keep_chat_grammar(text):
     from app.services import translation as tr
 
-    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True))
+    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default)
     with tr.translation_channel('chat'):
         request = tr._script_only_request(tier, 'instruction', text, 'gujarati', 2048)
     assert request.grammar is not None, text
@@ -271,7 +271,7 @@ def test_domain_recognition_does_not_depend_on_registered_suffix_list():
 def test_verbatim_detection_preserves_voice_grammar_policy(text):
     from app.services import translation as tr
 
-    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True))
+    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default)
     with tr.translation_channel('voice'):
         request = tr._script_only_request(tier, 'instruction', text, 'gujarati', 2048)
     assert request.grammar == tr.GU_SCRIPT_ONLY_GRAMMAR
@@ -303,7 +303,7 @@ EMAIL_ADDRESSES = [
 def test_email_domain_disables_unwritable_chat_grammar(email, language):
     from app.services import translation as tr
 
-    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True))
+    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default)
     text = f'Email {email} for application information.'
     instruction = tr._build_translation_instruction(text, 'english', language)
     with tr.translation_channel('chat'):
@@ -326,7 +326,7 @@ def test_email_and_context_reach_translation_together(monkeypatch, email, size_r
 def test_email_detection_does_not_change_voice_grammar(email):
     from app.services import translation as tr
 
-    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True))
+    tier = SimpleNamespace(tier=SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default)
     with tr.translation_channel('voice'):
         request = tr._script_only_request(tier, 'instruction', f'Email {email}.', 'gujarati', 2048)
     assert request.grammar == tr.GU_SCRIPT_ONLY_GRAMMAR
