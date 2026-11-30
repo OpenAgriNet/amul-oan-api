@@ -224,6 +224,7 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
         try:
             value = 0
             while True:
+                await asyncio.sleep(0)  # a model stream awaits its socket between chunks
                 value += 1
                 state["produced"] = value
                 yield f"chunk-{value}"
@@ -238,7 +239,7 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
             chain=[_chain(ttft_ms=100)[0]],
         )
         async for _ in stream:
-            # Let the producer fill the one-item queue and block on its next put.
+            # Let the producer run ahead of the caller.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             await stream.aclose()
@@ -254,7 +255,7 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
 def test_hangup_closes_source_in_its_own_task(monkeypatch, hangup):
     """A model stream holds an HTTP response open until its generator is closed,
     and pydantic-ai's generators can only be closed in the task that runs them.
-    A caller that hangs up while the producer waits on the queue must get the
+    A caller that hangs up while the producer is ahead of it must get the
     source closed there, not left for the garbage collector to close in another
     task (which fails in pydantic-ai and leaks the pooled connection)."""
     monkeypatch.setattr(fb, "emit", lambda event: None)
@@ -264,6 +265,7 @@ def test_hangup_closes_source_in_its_own_task(monkeypatch, hangup):
         state["task"] = asyncio.current_task()
         try:
             while True:
+                await asyncio.sleep(0)  # a model stream awaits its socket between chunks
                 yield "chunk"
         finally:
             state["closed_in"] = asyncio.current_task()
