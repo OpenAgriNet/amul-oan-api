@@ -201,6 +201,7 @@ async def test_pretranslation_uses_provider_protocol_and_trace(monkeypatch):
         provider="anthropic",
         model_name="claude-haiku",
         handle=types.SimpleNamespace(messages=Messages()),
+        max_output_tokens=lambda default: default,
     )
 
     result = await tr.pretranslate_with_tier(
@@ -350,7 +351,9 @@ def test_species_changes_only_the_instruction_text():
 
     assert tr._build_translation_instruction("Keep the calf warm.", "english", "gujarati", species=None) == plain
     assert "a camel calf" in camel and camel.replace(line, "") == plain
-    tier = types.SimpleNamespace(tier=types.SimpleNamespace(target_script_only=True))
+    tier = types.SimpleNamespace(
+        tier=types.SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default
+    )
     req_plain = tr._script_only_request(tier, plain, "Keep the calf warm.", "gujarati", 2048)
     req_camel = tr._script_only_request(tier, camel, "Keep the calf warm.", "gujarati", 2048)
     assert (req_camel.grammar, req_camel.max_tokens) == (req_plain.grammar, req_plain.max_tokens)

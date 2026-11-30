@@ -269,18 +269,24 @@ def _build_messages(
     ]
 
 
+#: Voice moderation's output cap when its tier sets no max_output_tokens.
+MODERATION_MAX_OUTPUT_TOKENS = 200
+
+
 async def _create_moderation_response(
     client: AsyncOpenAI,
     model: str,
     text: str,
     source_lang: str,
     recent_history_text: str = "",
+    *,
+    max_tokens: int = MODERATION_MAX_OUTPUT_TOKENS,
 ):
     return await asyncio.wait_for(
         client.chat.completions.create(
             model=model,
             messages=_build_messages(text, source_lang, recent_history_text),
-            max_completion_tokens=200,
+            max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
         ),
         timeout=pretranslation_timeout_s(),
@@ -362,7 +368,8 @@ async def check_moderation(
         attempts.append(attempt_info)
         try:
             response = await _create_moderation_response(
-                attempt.handle, attempt.model_name, text, source_lang, recent_history_text
+                attempt.handle, attempt.model_name, text, source_lang, recent_history_text,
+                max_tokens=attempt.max_output_tokens(MODERATION_MAX_OUTPUT_TOKENS),
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict_strict(raw)
@@ -471,6 +478,9 @@ async def _check_moderation_legacy(
     ]
     try:
         client, model, provider = _moderation_client_and_model(execution)
+        max_tokens = _moderation_tier(execution, _legacy_profile_name()).max_output_tokens(
+            MODERATION_MAX_OUTPUT_TOKENS
+        )
         requested_tier = "managed" if provider == "openai" else "oss"
         attempts[0]["tier"] = requested_tier
         requested_provider = provider
@@ -503,6 +513,7 @@ async def _check_moderation_legacy(
                 text,
                 source_lang,
                 recent_history_text,
+                max_tokens=max_tokens,
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict(raw)
@@ -539,6 +550,7 @@ async def _check_moderation_legacy(
                 text,
                 source_lang,
                 recent_history_text,
+                max_tokens=max_tokens,
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict(raw)

@@ -170,7 +170,8 @@ def _module_steps(monkeypatch):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="How much water?"))])
 
     tier = SimpleNamespace(provider="openai", model_name="gpt", served_tier="openai:gpt[0]", handle=SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=_completions))))
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_completions))),
+        max_output_tokens=lambda default: default)
 
     monkeypatch.setattr(suggestions_task, "get_langfuse_client", lambda: client)
     monkeypatch.setattr(suggestions_task, "propagate_attributes", client.propagate_attributes)

@@ -39,8 +39,16 @@ def _non_meaningful_client_and_model(execution: ExecutionContext) -> tuple[Async
     The NON_MEANINGFUL step is profile-invariant (a single tier in ``defaults``),
     read under ``managed`` as voice's resolver did. Fail-open behaviour is
     unchanged."""
-    mt = replace(execution, profile_name="managed").target(Step.NON_MEANINGFUL)
+    mt = _non_meaningful_target(execution)
     return mt.handle, mt.model_name, mt.provider
+
+
+def _non_meaningful_target(execution: ExecutionContext):
+    return replace(execution, profile_name="managed").target(Step.NON_MEANINGFUL)
+
+
+#: The classifier's output cap when its tier sets no max_output_tokens.
+NON_MEANINGFUL_MAX_OUTPUT_TOKENS = 120
 
 
 @dataclass(frozen=True)
@@ -120,12 +128,14 @@ async def _create_non_meaningful_response(
     user_turns: list[str],
     source_lang: str,
     assistant_prompts: Optional[list[str]] = None,
+    *,
+    max_tokens: int = NON_MEANINGFUL_MAX_OUTPUT_TOKENS,
 ):
     return await asyncio.wait_for(
         client.chat.completions.create(
             model=model,
             messages=_build_messages(user_turns, source_lang, assistant_prompts),
-            max_completion_tokens=120,
+            max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
         ),
         timeout=settings.voice_non_meaningful_timeout_seconds,
@@ -147,6 +157,7 @@ async def check_non_meaningful_streak(
 
     try:
         client, model, provider = _non_meaningful_client_and_model(execution)
+        max_tokens = _non_meaningful_target(execution).max_output_tokens(NON_MEANINGFUL_MAX_OUTPUT_TOKENS)
     except Exception as e:
         logger.error("Non-meaningful client init failed (%s); failing open", e)
         return _allow(f"classifier client error: {type(e).__name__}", failed_open=True)
@@ -154,7 +165,9 @@ async def check_non_meaningful_streak(
 
     try:
         if not langfuse:
-            response = await _create_non_meaningful_response(client, model, turns, source_lang, prompts)
+            response = await _create_non_meaningful_response(
+                client, model, turns, source_lang, prompts, max_tokens=max_tokens
+            )
             raw = (response.choices[0].message.content or "").strip()
             return _parse_verdict(raw)
 
@@ -172,7 +185,9 @@ async def check_non_meaningful_streak(
                 "provider": provider,
             },
         ) as observation:
-            response = await _create_non_meaningful_response(client, model, turns, source_lang, prompts)
+            response = await _create_non_meaningful_response(
+                client, model, turns, source_lang, prompts, max_tokens=max_tokens
+            )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict(raw)
             observation.update(

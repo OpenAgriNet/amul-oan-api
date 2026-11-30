@@ -820,12 +820,15 @@ def _script_only_request(tier, instruction: str, text: str, target_lang: str, ma
     """Prompt, grammar and output cap for this tier. A script-only tier gets the
     strict prompt, the grammar for its channel and target, and an output cap of
     twice the source (so a degenerate stream ends in seconds) up to 4096 (so a
-    long table is not cut at 2048 tokens, about 2,500 Gujarati characters). Any
-    other tier, or a target with no grammar, gets the shared instruction as is."""
+    long table is not cut at 2048 tokens, about 2,500 Gujarati characters), or up
+    to the tier's max_output_tokens when it sets one. Any other tier, or a target
+    with no grammar, gets the shared instruction as is, and the tier's
+    max_output_tokens, else ``max_tokens``."""
     code = LANG_CODES.get(target_lang.lower())
+    cap = min(tier.max_output_tokens(4096), 2 * len(text) + 64)
+    max_tokens = tier.max_output_tokens(max_tokens)
     if not tier.tier.target_script_only:
         return _TierRequest(instruction, None, max_tokens)
-    cap = min(4096, 2 * len(text) + 64)
     if _is_voice_channel():
         if code != "gu":
             return _TierRequest(instruction, None, max_tokens)
@@ -1330,7 +1333,8 @@ async def translate_text(
     async def _run(tier):
         if tier.provider == "translategemma":
             return await _translategemma_unary(
-                tier.handle, tg_prompt, source_lang, target_lang, text, temperature, max_tokens,
+                tier.handle, tg_prompt, source_lang, target_lang, text, temperature,
+                tier.max_output_tokens(max_tokens),
                 served=tier, parent=parent,
             )
         req = _script_only_request(tier, instruction, text, target_lang, max_tokens)
@@ -1425,12 +1429,13 @@ async def pretranslate_with_tier(
     source_code = LANG_CODES.get(source_lang.lower(), source_lang.lower())
     system = _pretranslation_system_with_glossary(text)
     user = f"Translate this {source_name} ({source_code}) text to English.\n\n{text.strip()}"
+    cap = tier.max_output_tokens(max_tokens)
 
     async def _translate() -> str:
         if tier.provider == "anthropic":
             response = await tier.handle.messages.create(
                 model=tier.model_name,
-                max_tokens=max_tokens,
+                max_tokens=cap,
                 temperature=0.0,
                 system=system,
                 messages=[{"role": "user", "content": user}],
@@ -1444,7 +1449,7 @@ async def pretranslate_with_tier(
             return "".join(parts).strip()
         response = await tier.handle.chat.completions.create(
             model=tier.model_name,
-            max_completion_tokens=max_tokens,
+            max_completion_tokens=cap,
             temperature=0.0,
             messages=[
                 {"role": "system", "content": system},
@@ -1527,7 +1532,8 @@ async def translate_text_stream_fast(
     def _make_stream(tier):
         if tier.provider == "translategemma":
             return _translategemma_stream(
-                tier.handle, tg_prompt, source_lang, target_lang, text, temperature, max_tokens,
+                tier.handle, tg_prompt, source_lang, target_lang, text, temperature,
+                tier.max_output_tokens(max_tokens),
                 served=tier, parent=parent,
             )
         req = _script_only_request(tier, instruction, text, target_lang, max_tokens)
