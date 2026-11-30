@@ -259,8 +259,6 @@ def test_technician_summary_all_banned_farmers_drop_every_cached_group():
 
 PROMPTS = (
     "voice_system_translation_pipeline_en.md",
-    "voice_system_translation_pipeline_gpt5_1_en.md",
-    "voice_system_translation_pipeline_gemma4_en.md",
 )
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "assets" / "prompts"
 UNQUALIFIED_TRY_AGAIN = (

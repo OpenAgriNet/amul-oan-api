@@ -486,8 +486,8 @@ async def _translate_to_english_pretranslation(
     call_context: str = "",
 ) -> str:
     """Single parametrized pretranslation body — the collapse of the former
-    ``translate_to_english_with_gpt5_mini`` / ``translate_to_english_with_oss_vllm``
-    twins (identical bodies bar the client/model/langfuse-label). The two public
+    managed-OpenAI and OSS-vLLM translate_to_english twins (identical bodies bar
+    the client/model/langfuse-label). The two public
     wrappers below supply the managed-OpenAI vs OSS-vLLM (client, model, label);
     everything else — early-returns, glossary replacement, empty/timeout handling,
     the Langfuse ``query_pretranslation`` observation — is shared verbatim.

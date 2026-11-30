@@ -106,8 +106,6 @@ def test_chat_agent_routes_salary_to_the_milk_tool():
 
 @pytest.mark.parametrize("name", [
     "voice_system_translation_pipeline_en.md",
-    "voice_system_translation_pipeline_gemma4_en.md",
-    "voice_system_translation_pipeline_gpt5_1_en.md",
 ])
 def test_voice_agent_routes_salary_to_the_milk_tool(name):
     text = (PROMPTS / name).read_text(encoding="utf-8")
