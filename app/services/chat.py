@@ -10,7 +10,7 @@ import re
 import time
 from fastapi import BackgroundTasks
 from agents.agrinet import agrinet_agent
-from agents.doctor import doctor_agent
+from agents.doctor import DOCTOR_MAX_OUTPUT_TOKENS, doctor_agent
 from agents.moderation import doctor_moderation_agent, moderation_agent
 from app import llm_core, log_context, metrics
 from app.llm_core import Step as _LlmStep
@@ -1159,7 +1159,9 @@ async def _chat_agent_input(
 
     async def _moderate(target):
         try:
-            return await active_moderation_agent.run(user_message, model=target.handle)
+            return await active_moderation_agent.run(
+                user_message, model=target.handle, **target.agent_settings()
+            )
         except asyncio.CancelledError:
             # The walker's tier deadline cancels the attempt (it then raises
             # TimeoutError). A caller hang-up cancels the whole turn instead, and
@@ -1395,6 +1397,7 @@ async def _chat_agent_input(
         history=history,
         observe=observe,
         after_run=after_run,
+        max_output_ceiling=DOCTOR_MAX_OUTPUT_TOKENS if active_agent is doctor_agent else None,
     )
 
 
@@ -1822,6 +1825,8 @@ async def run_turn(
                 new_messages: list = []
                 # Only a surface that sets limits passes them (voice's).
                 limits = {} if agent_input.usage_limits is None else {"usage_limits": agent_input.usage_limits}
+                if agent_input.max_output_ceiling is not None:
+                    limits["max_output_ceiling"] = agent_input.max_output_ceiling
 
                 english_src = execution.stream(
                     agent_input.agent,

@@ -82,6 +82,13 @@ class Tier(BaseModel):
     api_version: Optional[str] = None
     admission: AdmissionPolicy = AdmissionPolicy.AUTO
     label: Optional[str] = None
+    # Output-token cap of every call this tier serves, sent as that call's
+    # max_tokens / max_completion_tokens. Left out, each call site sends its own
+    # default (what it sent before this field existed), or no cap where it sent
+    # none. A call that shares its tier with another and has a narrower limit of
+    # its own (the doctor persona on the agent tiers, the consent check on the
+    # non_meaningful tier) keeps that limit under this cap.
+    max_output_tokens: Optional[int] = Field(default=None, gt=0, strict=True)
 
     model_config = {"frozen": True}
 

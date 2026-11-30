@@ -141,7 +141,7 @@ def test_legacy_path_used_when_fallback_is_off(monkeypatch):
 def test_legacy_path_fails_open_on_client_error(_legacy, monkeypatch):
     monkeypatch.setattr(mod, "_moderation_client_and_model", lambda execution: ("client", "model", "openai"))
 
-    async def _boom(client, model, text, source_lang, recent_history_text=""):
+    async def _boom(client, model, text, source_lang, recent_history_text="", **_kw):
         raise ConnectionError("moderation backend down")
 
     monkeypatch.setattr(mod, "_create_moderation_response", _boom)
@@ -153,7 +153,7 @@ def test_legacy_path_fails_open_on_client_error(_legacy, monkeypatch):
 def test_legacy_path_malformed_output_fails_open(_legacy, monkeypatch):
     monkeypatch.setattr(mod, "_moderation_client_and_model", lambda execution: ("client", "model", "openai"))
 
-    async def _garbage(client, model, text, source_lang, recent_history_text=""):
+    async def _garbage(client, model, text, source_lang, recent_history_text="", **_kw):
         return _resp("not-json-at-all")
 
     monkeypatch.setattr(mod, "_create_moderation_response", _garbage)
@@ -190,7 +190,7 @@ def test_legacy_client_failure_reports_the_model_it_meant_to_use(_legacy, monkey
 def test_legacy_success_records_requested_actual(_legacy, monkeypatch):
     monkeypatch.setattr(mod, "_moderation_client_and_model", lambda execution: ("legacy-client", "legacy-model", "openai"))
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         return _resp('{"category": "in_scope", "reason": "ok"}')
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -232,7 +232,7 @@ def oss_on(monkeypatch):
 
 
 def test_oss_failure_falls_back_to_managed(oss_on, monkeypatch):
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         if model == "gemma":
             raise ConnectionError("vllm refused")
         return _resp('{"category": "in_scope", "reason": "ok"}')
@@ -252,7 +252,7 @@ def test_oss_failure_falls_back_to_managed(oss_on, monkeypatch):
 
 
 def test_both_tiers_fail_fails_open(oss_on, monkeypatch):
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         raise ConnectionError("down")
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -272,7 +272,7 @@ def test_both_tiers_fail_fails_closed_when_fail_open_is_off(oss_on, monkeypatch)
         lambda surface, name, fallback: False if name == "moderation_fail_open" else real(surface, name, fallback),
     )
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         raise ConnectionError("down")
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -289,7 +289,7 @@ def test_both_tiers_fail_fails_closed_when_fail_open_is_off(oss_on, monkeypatch)
 
 def test_a_reply_with_no_choices_on_every_tier_fails_closed(oss_on, monkeypatch):
     """Not clearly the tiers being down, so not a reason to let the call through."""
-    async def no_choices(client, model, text, source_lang, recent_history_text=""):
+    async def no_choices(client, model, text, source_lang, recent_history_text="", **_kw):
         return SimpleNamespace(choices=[])
 
     monkeypatch.setattr(mod, "_create_moderation_response", no_choices)
@@ -327,7 +327,7 @@ def _litellm_400(message, error_type):
     (IndexError("list index out of range"), True),
 ])
 def test_every_attempt_decides_not_only_the_last(oss_on, monkeypatch, managed, opens):
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         if model == "gemma":
             raise asyncio.TimeoutError()
         if isinstance(managed, Exception):
@@ -385,7 +385,7 @@ def test_failure_kinds():
     (_Status(400, "connection refused for room"), _litellm_400("token budget too small", "invalid_request_error"), False),
 ])
 def test_a_4xx_counts_by_status_and_type_not_words(oss_on, monkeypatch, oss_error, managed_error, opens):
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         raise oss_error if model == "gemma" else managed_error
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -398,7 +398,7 @@ def test_a_4xx_counts_by_status_and_type_not_words(oss_on, monkeypatch, oss_erro
 
 
 def test_valid_reject_on_oss_does_not_fall_back(oss_on, monkeypatch):
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         return _resp('{"category": "offensive", "reason": "abuse"}')
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -411,7 +411,7 @@ def test_valid_reject_on_oss_does_not_fall_back(oss_on, monkeypatch):
 
 
 def test_malformed_output_on_every_tier_blocks_closed(oss_on, monkeypatch):
-    async def _garbage(client, model, text, source_lang, recent_history_text=""):
+    async def _garbage(client, model, text, source_lang, recent_history_text="", **_kw):
         return _resp("garbage")
 
     monkeypatch.setattr(mod, "_create_moderation_response", _garbage)
@@ -425,7 +425,7 @@ def test_a_profile_without_moderation_walks_the_managed_profile(oss_on, monkeypa
     The requested tier defaults to managed and the managed profile is walked."""
     models = []
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         models.append(model)
         return _resp(_VALID_REJECT)
 
@@ -442,7 +442,7 @@ def test_a_primary_that_cannot_be_built_degrades_to_managed(monkeypatch):
     still returns a verdict instead of raising into the caller."""
     monkeypatch.setattr(llm_execution, "emit", lambda event: None)
 
-    async def _down(client, model, text, source_lang, recent_history_text=""):
+    async def _down(client, model, text, source_lang, recent_history_text="", **_kw):
         raise ConnectionError("down")
 
     monkeypatch.setattr(mod, "_create_moderation_response", _down)
@@ -461,7 +461,7 @@ def test_a_primary_that_cannot_be_built_degrades_to_managed(monkeypatch):
 def test_each_attempt_gets_a_bare_openai_client_for_its_tier(oss_on, monkeypatch):
     calls = []
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         calls.append((client, model))
         if model == "gemma":
             raise ConnectionError("vllm refused")
@@ -502,7 +502,7 @@ def test_empty_input_allows_regardless_of_flag(fallback):
 def test_a_session_on_a_named_profile_is_moderated_on_that_profile(oss_on, monkeypatch):
     requested = []
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         return _resp(_VALID_IN_SCOPE)
 
     monkeypatch.setattr(mod, "_create_moderation_response", fake_create)
@@ -546,7 +546,7 @@ def _canary(*, managed_moderation=True):
 def test_each_tier_of_an_n_way_chain_is_tried_once_in_order(oss_on, monkeypatch, down, called, served):
     calls = []
 
-    async def fake_create(client, model, text, source_lang, recent_history_text=""):
+    async def fake_create(client, model, text, source_lang, recent_history_text="", **_kw):
         calls.append((str(client.base_url), model))
         if model in down:
             raise ConnectionError(f"{model} down")
@@ -568,7 +568,7 @@ def test_each_tier_of_an_n_way_chain_is_tried_once_in_order(oss_on, monkeypatch,
 
 
 def test_a_config_with_no_moderation_anywhere_fails_closed_instead_of_raising(oss_on, monkeypatch):
-    async def never(client, model, text, source_lang, recent_history_text=""):
+    async def never(client, model, text, source_lang, recent_history_text="", **_kw):
         raise AssertionError("no tier should be called")
 
     monkeypatch.setattr(mod, "_create_moderation_response", never)
