@@ -40,6 +40,8 @@ async def lifespan(app: FastAPI):
     """Lifespan events for startup and shutdown"""
     # Startup
     logger.info("startup", extra={"event": "app_startup", "debug": settings.debug})
+    from app import asyncgen_watch
+    asyncgen_watch.install()
     # Every supported private-data and booking tool now requires the callback
     # bridge. Refuse a superficially healthy deployment that cannot complete a
     # tool transaction.
