@@ -1418,10 +1418,12 @@ def _failure_reply(turn: Turn) -> str:
     return _UNAVAILABLE_MESSAGE_BY_LANG.get(lang, GENERIC_UNAVAILABLE_MESSAGE_EN)
 
 
-#: Chat's reply budget. Below the ingress's 60 s read timeout, past which the
-#: farmer would get nothing; on a normal week (17-23 Nov 2026) 0.7% of web turns
-#: started answering later than this, against 1.3% for 40 s.
-CHAT_REPLY_BUDGET_SECONDS = 45.0
+#: Chat's reply budget. The first byte must reach the farmer before the edge
+#: gives up at 60 s (the client closes at ~59.96 s and the ingress read timeout
+#: is 60 s), so the failure reply needs a few seconds of margin under that. 45 s
+#: cut 3-4% of chat turns at the 30 Nov 2026 morning peak that would have been
+#: answered at 45-60 s.
+CHAT_REPLY_BUDGET_SECONDS = 57.0
 
 #: The chat surface's population of the seam. Chat is the degenerate case: one
 #: classifier where voice has six.
