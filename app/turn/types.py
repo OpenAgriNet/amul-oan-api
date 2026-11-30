@@ -98,6 +98,10 @@ class TelephonyCall:
     #: and its utterance's (turn.v1's ``amul.utterance_id``). For the trace.
     trace_id: Optional[str] = None
     utterance_id: Optional[str] = None
+    #: Set when this request has the words the agent answered on this call a
+    #: moment ago, sent again by the provider: that answer, as the caller heard
+    #: it, to say again without the agent (app/voice/duplicates.py).
+    repeated_answer: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -405,6 +409,9 @@ class AgentInput:
     observe: Callable[[], AbstractContextManager[Any]] = nullcontext
     #: pydantic-ai ``UsageLimits`` for the run, or None for the agent's own.
     usage_limits: Any = None
+    #: A limit of the agent's own that the serving tier's output cap never
+    #: exceeds (the doctor persona's), or None.
+    max_output_ceiling: Optional[int] = None
     #: Given the agent's new messages, a raw line to say after its answer, or
     #: None. Voice's hangs up when the agent said the conversation is closing.
     closing_line: Optional[Callable[[Sequence[ModelMessage]], Optional[str]]] = None
@@ -532,7 +539,7 @@ class SurfaceProfile:
     """What a surface populates. One field per structure that is built."""
 
     surface: Surface
-    #: Ordered. First match wins and ends the turn. Chat has one; voice has five.
+    #: Ordered. First match wins and ends the turn. Chat has one; voice has six.
     classifiers: tuple[Classifier, ...] = ()
     #: Turns the agent's English stream into caller text. A surface that always
     #: answers from its classifiers never reaches it, so it may be left unset.
@@ -559,3 +566,11 @@ class SurfaceProfile:
     #: Languages switched off for this surface, whose turns are answered in
     #: English. Chat's come from its ``*_CHAT_ENABLED`` settings; voice has none.
     disabled_languages: Optional[Callable[[], set[str]]] = None
+    #: What the caller is told when the turn fails before it is answered: the
+    #: agent's tiers all failed, or the reply budget ran out. A fixed line in the
+    #: turn's language, so it needs no model. Left unset, the failure propagates.
+    failure_reply: Optional[Callable[[Turn], str]] = None
+    #: Seconds from the start of the turn to the first text the caller gets.
+    #: Past it the turn stops waiting and sends ``failure_reply``. A pipeline
+    #: file's ``reply_budget_seconds`` setting overrides it; None means no budget.
+    reply_budget_seconds: Optional[float] = None

@@ -28,6 +28,7 @@ from agents.tools.session_pmkisan import (
     resolve_identifier,
     set_pm_kisan_session,
 )
+from app.turn.external_writes import acts_externally
 from app.config import settings
 from helpers.utils import get_logger, to_ascii_digits
 
@@ -178,6 +179,7 @@ async def prepare_pm_kisan_tool(
     return tool_def if settings.vistaar_pmkisan_enabled else None
 
 
+@acts_externally  # sends the farmer an OTP
 async def initiate_pm_kisan_status_check(
     ctx: RunContext[FarmerContext], identifier: str = "", use_account_mobile: bool = False
 ) -> str:
@@ -342,6 +344,7 @@ async def _handle_status_result(
     return "PM-KISAN STATUS FOUND. Present these exact details only to this farmer:\n" + summary
 
 
+@acts_externally  # submits the farmer's OTP, which spends it
 async def check_pm_kisan_status_with_otp(ctx: RunContext[FarmerContext]) -> str:
     """Verify the OTP the farmer just sent and fetch their PM-KISAN status.
 

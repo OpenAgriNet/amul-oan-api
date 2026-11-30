@@ -24,8 +24,6 @@ from app.voice.farmer import _build_ai_technician_summary
 PROMPTS = Path(__file__).resolve().parents[1] / "assets" / "prompts"
 PROMPT_FILES = [
     "voice_system_translation_pipeline_en.md",
-    "voice_system_translation_pipeline_gpt5_1_en.md",
-    "voice_system_translation_pipeline_gemma4_en.md",
 ]
 LEAKED_NAMES = ["Ramesh Patel", "Suresh Patel", "Mahesh Parmar", "રાકેશ પટેલ", "સુરેશ પટેલ"]
 VALID_TECH_ID = "YWl0LXRlY2gtMDAwMDAwMQ=="  # 24 base64 chars — the real prod shape

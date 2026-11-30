@@ -19,6 +19,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional
 
 import httpx
+
+from app import log_context
 from pydantic_ai import RunContext
 
 from agents.tools.telemetry import reason, report_tool
@@ -218,7 +220,7 @@ async def _vistaar_search(intent: dict) -> list[dict]:
     `results.<leg>` and dropped `errors` on the floor, so a dead leg returned
     `[]` and every caller announced "none found".
     """
-    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s) as client:
+    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
         if VISTAAR_SEEKER_URL:
             # Canonical Beckn path: hand the raw intent to the seeker, which
             # signs + routes it to BH and returns the on_search it gets back

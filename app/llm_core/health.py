@@ -473,7 +473,7 @@ def prune_unhealthy(step: Optional[Step], tiers: list) -> list:
         )
         return tiers
     if len(kept) != len(tiers):
-        logger.info(
+        logger.debug(
             "health: pruned %d/%d unhealthy tier(s) from step=%s chain",
             len(tiers) - len(kept), len(tiers), getattr(step, "value", step),
         )

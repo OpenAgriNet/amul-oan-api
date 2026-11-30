@@ -281,8 +281,15 @@ class Settings(BaseSettings):
     beckn_redis_key_prefix: str = ""
     redis_socket_connect_timeout: int = 10
     redis_socket_timeout: int = 10
-    redis_max_connections: int = 100
+    # Per pool, per worker process. A command waits up to redis_pool_timeout_s for a
+    # free connection instead of opening more (app/core/cache.py), then fails like a Redis outage.
+    redis_max_connections: int = 32
+    redis_pool_timeout_s: float = 2.0
     redis_retry_on_timeout: bool = True
+    # Pooled connections unused this long are closed, so a burst doesn't pin them for the pod's life.
+    redis_pool_idle_timeout_s: float = 300.0
+    # PING a connection before reuse if it sat idle this long (catches server/NAT-closed sockets).
+    redis_health_check_interval_s: int = 30
 
     # Cache Configuration
     default_cache_ttl: int = 60 * 60 * 24  # 24 hours
@@ -345,8 +352,10 @@ class Settings(BaseSettings):
     farmer_cache_retention_seconds: int = int(os.getenv("FARMER_CACHE_RETENTION_SECONDS", str(60 * 60 * 24 * 7)))
 
     # Logging Configuration
-    log_level: str = "INFO"
-    log_format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    # LOG_LEVEL: unset = WARNING in production, INFO elsewhere (app/logging_setup.py).
+    log_level: Optional[str] = None
+    # LOG_FORMAT: "json" (one JSON object per line, the default) or "text" for local runs.
+    log_format: str = "json"
 
     # Telemetry Queue Configuration
     telemetry_queue_max_size: int = 1000
@@ -375,6 +384,9 @@ class Settings(BaseSettings):
     nudge_api_url: str = os.getenv("NUDGE_API_URL", "https://vistaar.getraya.app/api/nudge-user")
     nudge_timeout_seconds: float = float(os.getenv("NUDGE_TIMEOUT_SECONDS", "3.0"))
     enable_voice_nudges: bool = _get_bool_env("ENABLE_VOICE_NUDGES", default=True)
+    # A voice moderation refusal as irrelevant is asked again on the English
+    # pretranslation, and that verdict stands (#567).
+    voice_moderation_english_recheck: bool = _get_bool_env("VOICE_MODERATION_ENGLISH_RECHECK", default=False)
     # Voice's pre-turn classifiers (app/voice/classifiers.py) — also inert on the
     # chat path. Same names and defaults as voice-oan-api.
     stt_signal_retry_ceiling: int = int(os.getenv("STT_SIGNAL_RETRY_CEILING", "3"))
@@ -515,8 +527,6 @@ class Settings(BaseSettings):
     managed_max_concurrency: int = 64
     chat_history_max_tokens: Optional[int] = None
     chat_history_max_tokens_vllm_gemma: int = 10000
-    agrinet_max_tokens: Optional[int] = None
-    agrinet_max_tokens_vllm_gemma: int = 2048
     doctor_max_tokens: Optional[int] = None
     doctor_request_limit: int = 10
 

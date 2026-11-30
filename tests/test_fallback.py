@@ -224,6 +224,7 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
         try:
             value = 0
             while True:
+                await asyncio.sleep(0)  # a model stream awaits its socket between chunks
                 value += 1
                 state["produced"] = value
                 yield f"chunk-{value}"
@@ -238,7 +239,7 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
             chain=[_chain(ttft_ms=100)[0]],
         )
         async for _ in stream:
-            # Let the producer fill the one-item queue and block on its next put.
+            # Let the producer run ahead of the caller.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             await stream.aclose()
@@ -248,3 +249,97 @@ def test_stream_close_cancels_source_cleanly(monkeypatch):
     asyncio.run(drive())
     assert state["produced"] >= 3
     assert state["closed"] is True
+
+
+@pytest.mark.parametrize("hangup", ["aclose", "cancel"])
+def test_hangup_closes_source_in_its_own_task(monkeypatch, hangup):
+    """A model stream holds an HTTP response open until its generator is closed,
+    and pydantic-ai's generators can only be closed in the task that runs them.
+    A caller that hangs up while the producer is ahead of it must get the
+    source closed there, not left for the garbage collector to close in another
+    task (which fails in pydantic-ai and leaks the pooled connection)."""
+    monkeypatch.setattr(fb, "emit", lambda event: None)
+    state = {}
+
+    async def source(target):
+        state["task"] = asyncio.current_task()
+        try:
+            while True:
+                await asyncio.sleep(0)  # a model stream awaits its socket between chunks
+                yield "chunk"
+        finally:
+            state["closed_in"] = asyncio.current_task()
+
+    async def drive():
+        stream = fb.stream_with_fallback(
+            step=Step.AGENT,
+            session_id="s1",
+            make_stream=source,
+            chain=[_chain(ttft_ms=100)[0]],
+        )
+        first = asyncio.Event()
+
+        async def consume():
+            async for _ in stream:
+                first.set()
+                await asyncio.sleep(10)  # a slow caller; the producer fills the queue
+
+        consumer = asyncio.create_task(consume())
+        await first.wait()
+        await asyncio.sleep(0.01)
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        if hangup == "aclose":  # the caller closes the stream (a gate decline)
+            await stream.aclose()
+        else:  # the caller just drops it
+            del consumer, stream
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+    asyncio.run(drive())
+    assert state.get("closed_in") is state["task"]
+
+
+def test_scope_cancel_while_waiting_lets_source_finish_closing(monkeypatch):
+    """Starlette ends a streaming response on disconnect with an anyio scope
+    cancel, which re-cancels the consumer on every loop step. If the consumer is
+    parked on the queue, those cancels must not reach the drain task while it is
+    closing the source (an httpx response needs several awaits to release its
+    pooled connection)."""
+    import anyio
+
+    monkeypatch.setattr(fb, "emit", lambda event: None)
+    state = {"closed": False}
+
+    async def source(target):
+        try:
+            while True:
+                await asyncio.sleep(0.01)  # model slower than the caller
+                yield "chunk"
+        finally:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            state["closed"] = True
+
+    async def drive():
+        started = anyio.Event()
+
+        async def consume():
+            async for _ in fb.stream_with_fallback(
+                step=Step.AGENT,
+                session_id="s1",
+                make_stream=source,
+                chain=[_chain(ttft_ms=1000)[0]],
+            ):
+                started.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(consume)
+            await started.wait()
+            await asyncio.sleep(0.05)
+            tg.cancel_scope.cancel()
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    asyncio.run(drive())
+    assert state["closed"]

@@ -53,9 +53,12 @@ async def get_farmer_bonus_amount_api(
         if "Farmer bonus data not found" in body:
             return []
         if "Bonus amount not supported" in body:
-            logger.warning("Bonus provider does not support this union: %s", body)
+            logger.info("Bonus provider does not support this union: %s", body[:200])
         else:
-            logger.error("Bonus provider HTTP failure: %s", body, exc_info=True)
+            logger.error(
+                "Bonus provider HTTP failure status=%s: %s", exc.response.status_code, body[:200],
+                extra={"event": "bonus_provider_failed", "step": "bonus", "error_type": f"http_{exc.response.status_code}"},
+            )
     except (json.JSONDecodeError, ValueError):
         logger.error("Bonus provider returned an invalid response", exc_info=True)
     except Exception:

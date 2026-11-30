@@ -132,11 +132,11 @@ async def create_suggestions(
                         metadata=_step_metadata(execution),
                     )
 
-        logger.info(f"Suggestions: {suggestions}")
+        logger.debug("Suggestions generated count=%s", len(suggestions))
         
         # Store suggestions in cache
         result = await set_cache(f"suggestions_{storage_id}_{target_lang}", suggestions, ttl=SUGGESTIONS_CACHE_TTL)
-        logger.info(f"Suggestions saved for session {session_id}: {result}")
+        logger.debug("Suggestions saved ok=%s", bool(result))
         
         return suggestions
         

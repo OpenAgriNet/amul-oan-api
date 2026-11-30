@@ -27,7 +27,7 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Awaitable, Optional
 
 from app.core.cache import cache, redis_client, build_cache_key
 from app.config import settings
@@ -35,8 +35,12 @@ from app.observability import non_turn_root
 from app.services.telemetry_stamps import BACKGROUND_JOB, non_turn_v1_metadata
 from agents.tools.models.farmer_transport import AnimalRecord, FarmerDataEnvelope, FarmerRecord
 from agents.tools.models.union import is_ai_call_banned_union
-from agents.tools.beckn.amul import fetch_animal_profile, search_ai_technicians
+from agents.tools.beckn.amul import animal_cache_entries, fetch_animal_profile, search_ai_technicians
+from agents.tools.response_cache import prefetched
 from agents.tools.farmer import normalize_phone_to_mobile
+import logging
+
+from app.logging_setup import log_every
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -71,6 +75,31 @@ _PROGRESS_FAILED = "failed"
 # A refresh the farmer asked for (an animal's details just changed) skips the
 # animal-profile response cache, but not for animals fetched less than this ago.
 FARMER_ANIMAL_FORCE_MIN_AGE_SECONDS = 60
+
+# Why a lookup failed, for the voice turn's farmer_context step. Only a lookup
+# run through lookup_failure_noted() records it. The fetch tasks the lookup
+# starts share the holder, and the first reason stays: a fetch that outlives the
+# turn's budget can fail later.
+_lookup_failure: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "farmer_lookup_failure", default=None
+)
+
+
+def _note_failure(reason: str) -> None:
+    holder = _lookup_failure.get()
+    if holder is not None:
+        holder.setdefault("reason", reason)
+
+
+async def lookup_failure_noted(
+    lookup: Awaitable[Optional[FarmerDataEnvelope]], holder: dict
+) -> Optional[FarmerDataEnvelope]:
+    """Await ``lookup``, writing why it failed, if it did, to ``holder["reason"]``."""
+    token = _lookup_failure.set(holder)
+    try:
+        return await lookup
+    finally:
+        _lookup_failure.reset(token)
 
 
 def _normalize_cache_phone(phone: str) -> str:
@@ -277,11 +306,12 @@ async def _normalize_for_consumer(
         return None
     if _is_authoritative_envelope(envelope):
         return envelope
-    logger.info(
-        "Farmer cache read: non_authoritative phone_hash=%s lookup_status=%s",
+    logger.debug(
+            "Farmer cache read: non_authoritative phone_hash=%s lookup_status=%s",
         _phone_log_hash(phone),
         envelope.lookupStatus,
     )
+    _note_failure("non_authoritative")
     await enqueue_farmer_refresh(phone)
     return None
 
@@ -437,6 +467,10 @@ async def refresh_farmer_data(phone: str, *, background: bool = False) -> Option
             # rather than None — None would make max-serve-stale serve the ancient
             # record and would let the worker drop a queued phone as a no-op.
             logger.debug("Farmer refresh in flight for phone hash %s...; awaiting result", _cache_key(phone)[:8])
+            # Noted before the wait: voice's bounded fetch has the same budget as
+            # this wait and would note a timeout first. A wait that ends with the
+            # record leaves the turn resolved, and the reason is not read.
+            _note_failure("refresh_in_flight")
             env, cleared = await _await_inflight_refresh(
                 phone, lock_key, timeout=FARMER_COLD_FETCH_TIMEOUT
             )
@@ -493,6 +527,7 @@ async def refresh_farmer_data(phone: str, *, background: bool = False) -> Option
             return envelope
 
         # Provider/transport error: never replace authoritative cached data.
+        _note_failure("provider_error")
         existing = await get_cached_farmer_data(phone)
         if existing is not None and existing.lookupStatus == "found":
             logger.info(
@@ -508,6 +543,7 @@ async def refresh_farmer_data(phone: str, *, background: bool = False) -> Option
         return None
     except Exception as e:
         logger.warning("Farmer refresh failed for phone hash %s...: %s", _cache_key(phone)[:8], e)
+        _note_failure("exception")
         await _record_refresh_failure(phone, outcome="exception")
         return None
     finally:
@@ -557,7 +593,7 @@ async def _revalidate_stale_read(
     phone_hash = _phone_log_hash(phone)
 
     if not envelope.stale:
-        logger.info(
+        logger.debug(
             "Farmer cache read: cache_hit_fresh phone_hash=%s lookup_status=%s",
             phone_hash,
             envelope.lookupStatus,
@@ -566,28 +602,28 @@ async def _revalidate_stale_read(
 
     if allow_block_fetch and exceeds_max_serve_stale(envelope):
         if await _enqueue_backoff_active(phone):
-            logger.info(
-                "Farmer cache read: cold_fetch_deferred phone_hash=%s "
+            logger.debug(
+            "Farmer cache read: cold_fetch_deferred phone_hash=%s "
                 "lookup_status=%s reason=retry_backoff",
                 phone_hash,
                 envelope.lookupStatus,
             )
             return envelope
 
-        logger.info(
+        logger.debug(
             "Farmer cache read: cold_fetch phone_hash=%s lookup_status=%s reason=max_serve_stale",
             phone_hash,
             envelope.lookupStatus,
         )
         refreshed = await refresh_farmer_data_bounded(phone)
         if refreshed is not None:
-            logger.info(
-                "Farmer cache read: cold_fetch_success phone_hash=%s lookup_status=%s",
+            logger.debug(
+            "Farmer cache read: cold_fetch_success phone_hash=%s lookup_status=%s",
                 phone_hash,
                 refreshed.lookupStatus,
             )
             return refreshed
-        logger.warning(
+        logger.info(
             "Farmer cache read: cold_fetch_fallback_stale phone_hash=%s lookup_status=%s",
             phone_hash,
             envelope.lookupStatus,
@@ -596,8 +632,8 @@ async def _revalidate_stale_read(
         return envelope
 
     await enqueue_farmer_refresh(phone)
-    logger.info(
-        "Farmer cache read: cache_hit_stale_enqueued phone_hash=%s lookup_status=%s stale_reason=%s",
+    logger.debug(
+            "Farmer cache read: cache_hit_stale_enqueued phone_hash=%s lookup_status=%s stale_reason=%s",
         phone_hash,
         envelope.lookupStatus,
         envelope.staleReason,
@@ -621,7 +657,7 @@ def should_refresh_farmer_data(envelope: Optional[FarmerDataEnvelope]) -> bool:
 
 
 async def get_or_fetch_farmer_data(phone: str) -> Optional[FarmerDataEnvelope]:
-    """Cache-first retrieval used by the /user endpoint and loan tool.
+    """Cache-first retrieval for voice turns and the agent's tools.
 
     Fresh cache hits return immediately. Soft-stale hits are served immediately
     and enqueued for background refresh. Records older than max-serve-stale
@@ -637,18 +673,64 @@ async def get_or_fetch_farmer_data(phone: str) -> Optional[FarmerDataEnvelope]:
         return await _normalize_for_consumer(phone, result)
 
     if await _enqueue_backoff_active(phone):
-        logger.info(
+        logger.debug(
             "Farmer cache read: cold_fetch_deferred phone_hash=%s reason=retry_backoff",
             _phone_log_hash(phone),
         )
+        _note_failure("retry_backoff")
         return None
 
-    logger.info(
-        "Farmer cache read: cold_fetch phone_hash=%s reason=cache_miss",
+    logger.debug(
+            "Farmer cache read: cold_fetch phone_hash=%s reason=cache_miss",
         _phone_log_hash(phone),
     )
     refreshed = await refresh_farmer_data_bounded(phone)
     return await _normalize_for_consumer(phone, refreshed)
+
+
+# A found record /user/me refreshes, in the background, once it has less than a
+# refresh interval left before Redis drops it: 4 days with prod's 3-day interval
+# and 7-day retention, 6.5 with the code defaults.
+_PROFILE_REFRESH_AFTER = FARMER_CACHE_TTL - FARMER_REFRESH_INTERVAL
+
+
+async def get_farmer_data_for_profile(phone: str) -> Optional[FarmerDataEnvelope]:
+    """The cached record as it is, for the app's profile (/user/me).
+
+    The app shows the farmer's name and profile card from it, never the
+    technicians or animal records a refresh also fetches, and it reads far more
+    often than farmers talk to the agent: 98% of the farmer reads on 10-11 Nov
+    were /user/me (#565). So the read never waits, and a found record is not
+    refreshed here until ``_PROFILE_REFRESH_AFTER``, in the background, so that
+    Redis never drops the record of a farmer who only opens the app. Voice turns
+    and the agent's tools refresh it otherwise, and ``fetchedAt`` tells the app
+    when it was last updated.
+
+    A not_found record is still re-checked in the background once its interval
+    has passed, so a farmer who registers later shows up. With nothing cached,
+    the record is fetched as for every other reader.
+    """
+    phone = _normalize_cache_phone(phone)
+    cached = await get_cached_farmer_data(phone)
+    if cached is None:
+        return await get_or_fetch_farmer_data(phone)
+    if not _is_authoritative_envelope(cached):
+        return await _normalize_for_consumer(phone, cached)
+    age = _envelope_age_seconds(cached)
+    if cached.lookupStatus == "not_found":
+        due = cached.stale
+    else:
+        due = age is None or age >= _PROFILE_REFRESH_AFTER
+    if due:
+        await enqueue_farmer_refresh(phone)
+    logger.info(
+        "Farmer cache read: profile_served phone_hash=%s lookup_status=%s age_hours=%s refresh=%s",
+        _phone_log_hash(phone),
+        cached.lookupStatus,
+        None if age is None else round(age / 3600, 1),
+        due,
+    )
+    return cached
 
 
 # Cold fetches that outlived their turn's budget, held until they finish so the
@@ -683,11 +765,12 @@ async def refresh_farmer_data_bounded(
     try:
         return await asyncio.wait_for(asyncio.shield(fetch), timeout=timeout)
     except asyncio.TimeoutError:
-        logger.warning(
+        logger.info(
             "Cold farmer fetch exceeded %.1fs for phone hash %s...; finishing it in the background",
             timeout,
             _cache_key(phone)[:8],
         )
+        _note_failure("timeout")
         await enqueue_farmer_refresh(phone)
         return None
 
@@ -824,7 +907,14 @@ async def _fetch_animals(
             lastHealthActivity=animal.last_health_activity,
         )
 
-    animals = await asyncio.gather(*(_fetch(farmer, tag) for farmer, tag in jobs))
+    # One MGET for the cached profiles instead of a GET per tag (force_refresh skips the read).
+    entries = [] if force_refresh else [
+        entry
+        for farmer, tag in jobs
+        for entry in animal_cache_entries(tag, farmer.model_dump().get("unionCode"))
+    ]
+    async with prefetched(entries):
+        animals = await asyncio.gather(*(_fetch(farmer, tag) for farmer, tag in jobs))
     by_farmer: dict[int, list[AnimalRecord]] = {}
     for (farmer, _), animal in zip(jobs, animals):
         if animal is not None:
@@ -968,9 +1058,8 @@ async def _fetch_ai_technicians(records: list[FarmerRecord]) -> list[dict]:
         union_name = data.get("unionName") or data.get("union_name")
         if is_ai_call_banned_union(union_name if isinstance(union_name, str) else None):
             logger.info(
-                "Skipping AI technician lookup; union is banned from AI-call booking union=%s farmer=%s",
+                "Skipping AI technician lookup; union is banned from AI-call booking union=%s",
                 union_name,
-                data.get("farmerName"),
             )
             continue
         union_code = data.get("unionCode") or data.get("union_code")
@@ -993,11 +1082,15 @@ async def _fetch_ai_technicians(records: list[FarmerRecord]) -> list[dict]:
             )
             return (union_code, society_code), technicians
         except Exception as e:
-            logger.warning(
+            # One per farmer request while the provider is down: once per 5 min per worker is enough.
+            log_every(
+                logger, logging.WARNING, "ai_technician_lookup_failed", 300.0,
                 "AI technician lookup failed for union=%s society=%s: %s",
                 union_code,
                 society_code,
                 e,
+                extra={"event": "ai_technician_lookup_failed", "step": "farmer_context",
+                       "error_type": type(e).__name__},
             )
             return (union_code, society_code), None
 

@@ -83,13 +83,7 @@ async def send_nudge_message_raya(message: str, session_id: str, process_id: str
         if process_id:
             payload["process_id"] = process_id
 
-        logger.info(
-            "Nudge API request sent; session_id=%s process_id=%s url=%s payload=%s",
-            session_id,
-            process_id,
-            nudge_url,
-            payload,
-        )
+        logger.debug("Nudge API request sent; process_id=%s", process_id)
         with start_observation(
             "send_nudge_message_raya",
             input={"session_id": session_id, "process_id": process_id, "message": message},
@@ -106,43 +100,30 @@ async def send_nudge_message_raya(message: str, session_id: str, process_id: str
                     output={"status_code": response.status_code},
                     metadata={"url": nudge_url, "component": "nudge_api"},
                 )
-        response_body = response.text
-        logger.info(
-            "Nudge API response; session_id=%s process_id=%s status=%s body=%s",
-            session_id,
-            process_id,
-            response.status_code,
-            response_body,
-        )
         if response.status_code == 200:
-            logger.info(
-                "Nudge message sent; session_id=%s process_id=%s api_status=%s response=%s",
-                session_id,
-                process_id,
-                response.status_code,
-                response_body,
-            )
+            logger.debug("Nudge message sent; process_id=%s", process_id)
         else:
+            # The nudge is a filler while the caller waits: degraded, not failed.
             logger.warning(
-                "Nudge message API failed; session_id=%s process_id=%s api_status=%s response=%s",
-                session_id,
+                "Nudge message API failed; process_id=%s api_status=%s response_chars=%s",
                 process_id,
                 response.status_code,
-                response_body,
+                len(response.text or ""),
+                extra={"event": "nudge_failed", "step": "nudge", "error_type": f"http_{response.status_code}"},
             )
     except httpx.HTTPError as e:
-        logger.error(
-            "Error sending nudge message; session_id=%s process_id=%s error=%s",
-            session_id,
+        logger.warning(
+            "Error sending nudge message; process_id=%s error=%s",
             process_id,
-            e,
+            type(e).__name__,
+            extra={"event": "nudge_failed", "step": "nudge", "error_type": type(e).__name__},
         )
     except Exception as e:
-        logger.error(
-            "Unexpected error sending nudge message; session_id=%s process_id=%s error=%s",
-            session_id,
+        logger.warning(
+            "Unexpected error sending nudge message; process_id=%s error=%s",
             process_id,
-            e,
+            type(e).__name__,
+            extra={"event": "nudge_failed", "step": "nudge", "error_type": type(e).__name__},
         )
 
 

@@ -88,7 +88,7 @@ async def _maybe_resend_sms(session, record, mobile: str) -> Optional[str]:
     if not settings.loan_sms_enabled:
         record.sms_status = "dry_run"
         await session.commit()
-        logger.info("Loan SMS resend dry-run (LOAN_SMS_ENABLED=false) code=%s", record.code)
+        logger.info("Loan SMS resend dry-run (LOAN_SMS_ENABLED=false)")
         return "dry_run"
     sms = await send_loan_approval_sms(
         mobile, record.farmer_name or "", float(record.loan_amount or settings.loan_max_amount), record.code
@@ -97,7 +97,7 @@ async def _maybe_resend_sms(session, record, mobile: str) -> Optional[str]:
     record.sms_message_id = sms.message_id
     record.sms_error = sms.error
     await session.commit()
-    logger.info("Loan SMS re-sent code=%s status=%s", record.code, sms.status)
+    logger.info("Loan SMS re-sent status=%s", sms.status)
     return sms.status
 
 
@@ -284,7 +284,7 @@ async def evaluate_and_issue(
 
             # A loan already ISSUED/disbursed at the bank blocks a new one outright.
             if issued is not None:
-                logger.info("Loan already issued; session=%s (redeemed code %s)", session_id, issued.code)
+                logger.info("Loan already issued; session=%s (code redeemed)", session_id)
                 return LoanResult(
                     outcome=ALREADY_ISSUED, phone=mobile, code=issued.code,
                     loan_amount=float(issued.loan_amount) if issued.loan_amount else amount,
@@ -336,7 +336,7 @@ async def evaluate_and_issue(
             # Re-share an existing code (+ optional resend), or — confirmed — mint a new one.
             if existing is not None:
                 resent = await _maybe_resend_sms(session, existing, mobile)
-                logger.info("Loan code re-shared; session=%s (code %s, sms=%s, confirm=%s)", session_id, existing.code, resent, confirm)
+                logger.info("Loan code re-shared; session=%s (sms=%s, confirm=%s)", session_id, resent, confirm)
                 return LoanResult(
                     outcome=ELIGIBLE, phone=mobile, code=existing.code,
                     loan_amount=float(existing.loan_amount) if existing.loan_amount else amount,
@@ -378,11 +378,11 @@ async def evaluate_and_issue(
                 record.sms_error = sms.error
             else:
                 record.sms_status = "dry_run"
-                logger.info("Loan SMS dry-run (LOAN_SMS_ENABLED=false) code=%s", code)
+                logger.info("Loan SMS dry-run (LOAN_SMS_ENABLED=false)")
 
             await session.commit()
-            logger.info("Loan code issued code=%s session=%s amount=%s sms=%s channel=%s",
-                        code, session_id, amount, record.sms_status, channel)
+            logger.info("Loan code issued session=%s amount=%s sms=%s channel=%s",
+                        session_id, amount, record.sms_status, channel)
             return LoanResult(
                 outcome=ELIGIBLE, phone=mobile, code=code, loan_amount=amount,
                 milk_amount_month=milk_total, milk_threshold=threshold,

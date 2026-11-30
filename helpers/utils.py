@@ -49,15 +49,9 @@ def get_today_date_str() -> str:
 
 
 def get_logger(name):
-    """Get logger object."""
-    logger = logging.getLogger(name)
-    logger.setLevel(logging.DEBUG)
-    formatter = logging.Formatter(
-        '%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    ch = logging.StreamHandler()
-    ch.setFormatter(formatter)
-    logger.addHandler(ch)
-    return logger
+    """Module logger. Level and format come from the root handler that
+    app.logging_setup.configure installs (LOG_LEVEL, LOG_FORMAT)."""
+    return logging.getLogger(name)
 
 def count_tokens_str(doc: str) -> int:
     """Count tokens in a string.

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import BackgroundTasks
 
-import main  # noqa: F401 - registers the uvicorn access-log filter
+import main  # noqa: F401 - configures logging (uvicorn access line off)
 from agents.tools import session_pmkisan, vistaar_pmkisan
 from agents.tools.beckn.operations import (
     BecknActionResult,
@@ -230,10 +230,29 @@ async def test_records_outside_the_turn_are_masked(client, monkeypatch):
         "OTP [OTP]", "OTP [OTP]", "આધાર [AADHAAR_0124]", "મારી ગાય 2025 માં વિયાણી",
     ]
 
-    record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
-                               ("ip", "GET", "/api/chat/?query=OTP%205823&session_id=s1", "1.1", 200), None)
-    logging.getLogger("uvicorn.access").filter(record)
-    assert record.getMessage() == 'ip - "GET /api/chat/?query=<redacted>&session_id=s1 HTTP/1.1" 200'
+    # uvicorn's access line (client IP + raw query string) is off; the app's own
+    # access line names the route template, never the query.
+    assert logging.getLogger("uvicorn.access").disabled
+    from fastapi.testclient import TestClient
+    from app.logging_setup import JsonFormatter
+
+    lines = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            lines.append(JsonFormatter("test").format(record))
+
+    access = logging.getLogger("app.access")
+    handler, level = _Capture(), access.level
+    access.addHandler(handler)
+    access.setLevel(logging.INFO)
+    try:
+        TestClient(main.app).get("/api/chat/?query=OTP%205823&session_id=s1")
+    finally:
+        access.removeHandler(handler)
+        access.setLevel(level)
+    assert lines and all("5823" not in line and "query=" not in line for line in lines)
+    assert json.loads(lines[-1])["step"] == "/api/chat/"
 
 
 @pytest.mark.asyncio

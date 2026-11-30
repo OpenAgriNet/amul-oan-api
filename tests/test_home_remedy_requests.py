@@ -19,8 +19,6 @@ from helpers.utils import get_prompt
 
 VOICE_PROMPTS = (
     "voice_system_translation_pipeline_en",
-    "voice_system_translation_pipeline_gemma4_en",
-    "voice_system_translation_pipeline_gpt5_1_en",
 )
 VOICE_RENDER_CONTEXT = {
     "creation_date_words": "eleventh February two thousand twenty six",

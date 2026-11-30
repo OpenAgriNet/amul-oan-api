@@ -124,12 +124,16 @@ def test_a_failing_turn_records_error_and_still_closes_the_root(monkeypatch):
 
     monkeypatch.setattr(chat_service.agrinet_agent, "iter", _explode)
 
-    with pytest.raises(RuntimeError):
-        _run(_turn(), _recording_surface())
+    emissions = _run(_turn(), _recording_surface())
 
     events = _RecordingTelemetry.events
     assert events[-2:] == [("outcome", "error"), ("exit",)]
-    assert not [e for e in events if e[0] == "output"], "nothing reached the caller, so there is no output"
+    # The caller got only the failure reply, and the output names why.
+    reply = chat_service._failure_reply(_turn())
+    assert emissions == [TextEmission(reply)]
+    assert [e for e in events if e[0] == "output"] == [
+        ("output", "all_tiers_failed: RuntimeError: agent exploded", reply)
+    ]
 
 
 def _answer_in_two_parts(monkeypatch, second="Second part."):
@@ -172,11 +176,13 @@ def test_a_turn_that_failed_mid_answer_records_what_was_sent(monkeypatch):
     patch_turn(monkeypatch)
     turn = _answer_in_two_parts(monkeypatch, second=RuntimeError("model dropped"))
 
-    with pytest.raises(RuntimeError, match="model dropped"):
-        _run(turn, _recording_surface())
+    _run(turn, _recording_surface())
 
     events = _RecordingTelemetry.events
-    assert [e for e in events if e[0] == "output"] == [("output", "final", "First part. ")]
+    sent = "First part. \n\n" + chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN
+    assert [e for e in events if e[0] == "output"] == [
+        ("output", "failed_mid_answer: RuntimeError: model dropped", sent)
+    ]
     assert events[-2:] == [("outcome", "error"), ("exit",)]
 
 
@@ -189,10 +195,13 @@ def test_chat_writes_the_delivered_part_as_the_roots_output(monkeypatch):
 
     seen = patch_turn(monkeypatch)
     updates = _root_status(seen)
-    with pytest.raises(RuntimeError):
-        _run(_answer_in_two_parts(monkeypatch, second=RuntimeError("model dropped")), chat_service.CHAT_SURFACE)
-    assert [kw["output"] for kw in seen["trace_io"] if "output" in kw] == ["First part. "]
-    assert updates == [({"level": "ERROR", "status_message": "model dropped"}, "turn")]
+    _run(_answer_in_two_parts(monkeypatch, second=RuntimeError("model dropped")), chat_service.CHAT_SURFACE)
+    assert [kw["output"] for kw in seen["trace_io"] if "output" in kw] == [
+        "First part. \n\n" + chat_service.GENERIC_UNAVAILABLE_MESSAGE_EN
+    ]
+    assert updates == [
+        ({"level": "ERROR", "status_message": "failed_mid_answer: RuntimeError: model dropped"}, "turn")
+    ]
 
 
 def _open_span(seen):
@@ -219,10 +228,11 @@ def test_a_failing_turn_marks_its_root_an_error_with_what_it_raised(monkeypatch)
 
     monkeypatch.setattr(chat_service.agrinet_agent, "iter", _explode)
 
-    with pytest.raises(RuntimeError):
-        _run(_turn(), chat_service.CHAT_SURFACE)
+    _run(_turn(), chat_service.CHAT_SURFACE)
 
-    assert updates == [({"level": "ERROR", "status_message": "agent exploded"}, "turn")]
+    assert updates == [
+        ({"level": "ERROR", "status_message": "all_tiers_failed: RuntimeError: agent exploded"}, "turn")
+    ]
     assert {"level", "status_message"} <= set(json.loads(CONTRACT.read_text(encoding="utf-8"))["trace_fields"])
 
 

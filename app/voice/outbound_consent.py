@@ -50,8 +50,22 @@ def _consent_client_and_model(execution: ExecutionContext) -> tuple[AsyncOpenAI,
     parity checks for no behavioural gain. Promote it to its own step only if
     evaluation shows this gate wants a different model.
     """
-    mt = replace(execution, profile_name="managed").target(Step.NON_MEANINGFUL)  # profile-invariant (defaults)
+    mt = _consent_target(execution)
     return mt.handle, mt.model_name, mt.provider
+
+
+def _consent_target(execution: ExecutionContext):
+    return replace(execution, profile_name="managed").target(Step.NON_MEANINGFUL)  # profile-invariant (defaults)
+
+
+#: The consent check's own output limit. It shares the non_meaningful tier, so
+#: that tier's max_output_tokens applies to it too, never above this.
+CONSENT_MAX_OUTPUT_TOKENS = 80
+
+
+def _consent_max_tokens(execution: ExecutionContext) -> int:
+    tier_cap = _consent_target(execution).max_output_tokens(None)
+    return CONSENT_MAX_OUTPUT_TOKENS if tier_cap is None else min(tier_cap, CONSENT_MAX_OUTPUT_TOKENS)
 
 
 @dataclass(frozen=True)
@@ -125,12 +139,14 @@ def _build_messages(reply: str, source_lang: str) -> list[dict[str, str]]:
     ]
 
 
-async def _create_consent_response(client: AsyncOpenAI, model: str, reply: str, source_lang: str):
+async def _create_consent_response(
+    client: AsyncOpenAI, model: str, reply: str, source_lang: str, *, max_tokens: int = CONSENT_MAX_OUTPUT_TOKENS
+):
     return await asyncio.wait_for(
         client.chat.completions.create(
             model=model,
             messages=_build_messages(reply, source_lang),
-            max_completion_tokens=80,
+            max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
         ),
         timeout=settings.voice_outbound_consent_timeout_seconds,
@@ -144,6 +160,7 @@ async def classify_consent(reply: str, source_lang: str, *, execution: Execution
 
     try:
         client, model, provider = _consent_client_and_model(execution)
+        max_tokens = _consent_max_tokens(execution)
     except Exception as e:
         logger.error("Consent client init failed (%s); falling back to 'other'", e)
         return _other(f"classifier client error: {type(e).__name__}", failed_open=True)
@@ -151,7 +168,7 @@ async def classify_consent(reply: str, source_lang: str, *, execution: Execution
 
     try:
         if not langfuse:
-            response = await _create_consent_response(client, model, reply, source_lang)
+            response = await _create_consent_response(client, model, reply, source_lang, max_tokens=max_tokens)
             return _parse_verdict((response.choices[0].message.content or "").strip())
 
         with langfuse.start_as_current_observation(
@@ -164,7 +181,7 @@ async def classify_consent(reply: str, source_lang: str, *, execution: Execution
                 "provider": provider,
             },
         ) as observation:
-            response = await _create_consent_response(client, model, reply, source_lang)
+            response = await _create_consent_response(client, model, reply, source_lang, max_tokens=max_tokens)
             verdict = _parse_verdict((response.choices[0].message.content or "").strip())
             observation.update(
                 output={

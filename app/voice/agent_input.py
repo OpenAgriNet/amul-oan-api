@@ -28,6 +28,8 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from pydantic_ai.usage import UsageLimits
 
 from agents.deps import MEMORY_INSTRUCTIONS, FarmerAccount, FarmerContext
+from agents.farmer_context import _Lookups
+from agents.tools.ai_call import unheard_booking_note
 from agents.tools.farmer_cache import (
     enqueue_farmer_refresh,
     get_farmer_data_cached_only,
@@ -35,6 +37,8 @@ from agents.tools.farmer_cache import (
 )
 from agents.voice.agent import voice_agents
 from agents.voice.services.farmer_identity import (
+    FOUND,
+    UNRESOLVED,
     has_usable_farmer_identity,
     identity_state_for_envelope,
     identity_tool_groups,
@@ -177,6 +181,17 @@ def _build_runtime_context_request(deps: FarmerContext) -> ModelRequest:
     return ModelRequest(parts=[UserPromptPart(content="\n".join(context_lines))])
 
 
+def _farmer_lookup_report(identity: str, failure: Optional[str]) -> dict:
+    """turn.v1's farmer_context metadata for the turn's farmer lookup, as chat
+    records its lookups (agents/farmer_context.py). A lookup that left the turn
+    unresolved failed: unavailable, level ERROR, and why in the status message."""
+    lookups = _Lookups(found=identity == FOUND)
+    lookups.record("farmer", (failure or "unknown") if identity == UNRESOLVED else None)
+    if not lookups.failed:
+        return {"metadata": lookups.metadata()}
+    return {"metadata": lookups.metadata(), "level": "ERROR", "status_message": lookups.status_message()}
+
+
 # Said after the agent's ticket line, once the booking is confirmed.
 _BOOKED_CALL_CLOSING = {
     "gu": "બુકિંગ થઈ ગયું છે, હવે હું કોલ પૂરો કરું છું. સમય આપવા બદલ આભાર.",
@@ -219,13 +234,13 @@ def _heat_alert_hint(call) -> str:
     )
 
 
-def _build_query_hints_request(deps: FarmerContext) -> Optional[ModelRequest]:
+def _build_query_hints_request(deps: FarmerContext) -> ModelRequest:
     """Per-query hints derived from the caller's current utterance: disambiguation
     rules (for ambiguous terms) and the voice answer mode. Kept OUT of the stable
     pre-history context — these change every turn, so placing them before history
     would break the cacheable prefix. Appended right before the user message
     instead, where the instructions also sit closest to the query they describe.
-    Returns None when the query triggers neither hint."""
+    Every turn has one: it asks for a fact to be looked up before it is answered."""
     hint_lines: list[str] = []
     if deps.memory_read_allowed:
         hint_lines.append(
@@ -249,10 +264,16 @@ def _build_query_hints_request(deps: FarmerContext) -> Optional[ModelRequest]:
         )
     elif answer_mode == "action_first_symptom":
         hint_lines.append(
-            "- Voice answer mode: action-first symptom response. Start with the most useful immediate action in one short sentence. Add at most one short safety or escalation sentence. Do not give long background, multiple causes, or a symptom checklist unless asked."
+            # Search first (#611): without it, health questions with this hint
+            # were answered "contact a veterinarian" alone, from memory.
+            "- Voice answer mode: action-first symptom response. Call `search_documents` for this question before you answer, even if the answer seems obvious. Start with the most useful immediate step the documents give, in one short sentence. If the animal may need a veterinarian, add when to call one in one short sentence; never answer with only \"contact a veterinarian\". Do not give long background, multiple causes, or a symptom checklist unless asked."
         )
-    if not hint_lines:
-        return None
+    # Every turn (#611): a follow-up was answered from memory, and "I don't know"
+    # said with no search. In the system prompt this rule changed 1 of 83 such
+    # turns on dev; here, before the caller's words, 25.
+    hint_lines.append(
+        "- If this turn asks for a fact (an amount, a scheme, how to apply, where to get something), call a tool before you answer, even after a short yes. Say that you don't know, or that you checked, only after that tool call found nothing."
+    )
     return ModelRequest(parts=[UserPromptPart(content="\n".join(["Hints for the current user query:", *hint_lines]))])
 
 
@@ -457,7 +478,8 @@ async def _voice_agent_input(
                         unions=farmer_unions,
                         farmer_info_chars=len(farmer_info),
                         technician_info_chars=len(ai_technician_info),
-                    )
+                    ),
+                    **_farmer_lookup_report(farmer_identity, background.farmer_lookup_failure),
                 )
             logger.info(
                 "Farmer summary loaded from cache; session_id=%s source=%s stale=%s unions=%s summary_chars=%s technician_chars=%s",
@@ -597,12 +619,20 @@ async def _voice_agent_input(
             turn.call.heat_alert.event_id if turn.call is not None and turn.call.heat_alert else None
         ),
     )
+    # A request that a newer one has taken over does not book.
+    deps.set_staleness_check(is_stale)
     # Let side-effecting tools (bookings) self-gate on the concurrent
     # moderation verdict before performing any write.
     deps.set_moderation_task(background.moderation_task)
     deps.set_voice_booking_callback(background.record_booking_attempt)
 
     user_message = deps.get_user_message()
+    booking_note = await unheard_booking_note(session_id, turn.history)
+    if booking_note:
+        # In the prompt rather than a hint, so a turn that is heard saves it to
+        # the call's history and the next turn does not say it again.
+        logger.info("Caller not yet told the booking's ticket; session_id=%s", session_id)
+        user_message = f"{booking_note}\n\n{user_message}"
     runtime_context_request = _build_runtime_context_request(deps)
     # Sizes only: the conversation and the model's message carry the farmer's
     # words and details, which stay out of application logs.
@@ -626,12 +656,10 @@ async def _voice_agent_input(
     )
     logger.info(f"Trimmed history length: {len(trimmed_history)} messages")
     # Stable context first → [system][stable-context][history] is a single
-    # growing prefix vLLM can cache across turns. Per-query hints (if any)
+    # growing prefix vLLM can cache across turns. Per-query hints
     # go last, right before the user message, so they never break it.
     model_input_history = [runtime_context_request, *trimmed_history]
-    query_hints_request = _build_query_hints_request(deps)
-    if query_hints_request is not None:
-        model_input_history.append(query_hints_request)
+    model_input_history.append(_build_query_hints_request(deps))
     if turn.call is not None and turn.call.heat_alert is not None:
         model_input_history.append(
             ModelRequest(parts=[UserPromptPart(content=(
@@ -661,8 +689,8 @@ async def _voice_agent_input(
 
     if settings.retrieval_audit_log:
         logger.info(
-            "RETRIEVAL_AUDIT query=%r session_id=%s process_id=%s target_lang=%s",
-            processing_query,
+            "RETRIEVAL_AUDIT query_chars=%s session_id=%s process_id=%s target_lang=%s",
+            len(processing_query or ""),
             session_id,
             process_id,
             requested_target_lang,

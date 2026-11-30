@@ -54,7 +54,7 @@ def test_metrics_invalid_multiprocess_dir_falls_back_with_samples(tmp_path):
     unwritable.mkdir(mode=0o555)
     sample = (
         'llm_served_total{kind="managed",model="gpt",provider="openai",'
-        'step="agent"} 1.0'
+        'step="agent",surface="none"} 1.0'
     )
     for path in (blocked / "metrics", unwritable):
         env = os.environ.copy()

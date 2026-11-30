@@ -15,6 +15,7 @@ from agents.voice.services.farmer_identity import (
     CODE_PATTERN,
     invalid_identity_code_field,
 )
+from app.turn.external_writes import acts_externally
 from app.voice.models.union import UNION_BANNED_MESSAGE, any_union_banned_from_ai_calls
 from helpers.utils import get_logger
 
@@ -33,6 +34,8 @@ INVALID_IDENTIFIERS_MESSAGE = (
     "Artificial insemination call booking failed. "
     "The farmer or technician details are not available."
 )
+# Only the model sees it: the turn's reply is never spoken.
+SUPERSEDED_MESSAGE = "Not booked: the caller kept talking, and a newer request handles what they said."
 
 
 def _invalid_booking_identifier(
@@ -57,6 +60,7 @@ def _invalid_booking_identifier(
     return None
 
 
+@acts_externally  # books an AI technician visit
 async def create_ai_call(
     ctx: RunContext[FarmerContext],
     union_code: str,
@@ -91,8 +95,8 @@ async def create_ai_call(
     """
     session_id = ctx.deps.session_id
     logger.info(
-        "AI call tool invoked: session=%s union=%s society=%s user_id=%s species=%s",
-        session_id, union_code, society_code, user_id, species.value,
+        "AI call tool invoked: union=%s society=%s species=%s",
+        union_code, society_code, species.value,
     )
 
     # Moderation runs concurrently with the agent, so this booking write must
@@ -124,11 +128,19 @@ async def create_ai_call(
     )
     if invalid_field is not None:
         logger.warning(
-            "AI call blocked: invalid %s; session=%s union=%s society=%s user_id=%s",
-            invalid_field, session_id, union_code, society_code, user_id,
+            "AI call blocked: invalid %s; union=%s society=%s",
+            invalid_field, union_code, society_code,
         )
         report_tool("error", f"invalid {invalid_field}")
         return INVALID_IDENTIFIERS_MESSAGE
+
+    # Raya sends a new request when the caller keeps talking, and that request
+    # takes the call over. This turn's reply will not be heard and its turn is
+    # not saved, so it must not book: the newer request has the caller's full
+    # words and decides.
+    if await ctx.deps.superseded():
+        logger.info("AI call not booked: a newer request took the call over; session=%s", session_id)
+        return SUPERSEDED_MESSAGE
 
     # Chat's Beckn booking: one reservation per session whatever
     # AI_CALL_BOOKING_GUARD_ENABLED says, released only when the booking

@@ -201,6 +201,7 @@ async def test_pretranslation_uses_provider_protocol_and_trace(monkeypatch):
         provider="anthropic",
         model_name="claude-haiku",
         handle=types.SimpleNamespace(messages=Messages()),
+        max_output_tokens=lambda default: default,
     )
 
     result = await tr.pretranslate_with_tier(
@@ -350,7 +351,9 @@ def test_species_changes_only_the_instruction_text():
 
     assert tr._build_translation_instruction("Keep the calf warm.", "english", "gujarati", species=None) == plain
     assert "a camel calf" in camel and camel.replace(line, "") == plain
-    tier = types.SimpleNamespace(tier=types.SimpleNamespace(target_script_only=True))
+    tier = types.SimpleNamespace(
+        tier=types.SimpleNamespace(target_script_only=True), max_output_tokens=lambda default: default
+    )
     req_plain = tr._script_only_request(tier, plain, "Keep the calf warm.", "gujarati", 2048)
     req_camel = tr._script_only_request(tier, camel, "Keep the calf warm.", "gujarati", 2048)
     assert (req_camel.grammar, req_camel.max_tokens) == (req_plain.grammar, req_plain.max_tokens)
@@ -486,6 +489,40 @@ async def test_a_silage_suppliers_name_is_pinned_on_the_voice_and_chat_streams(
     _patch_aiohttp(monkeypatch, _FakeResp(sse=_sse(*chunks)))
     chat = "".join([c async for c in tr.translate_text_stream_fast(src, "english", "gujarati")])
     assert chat == said
+
+
+@pytest.mark.asyncio
+async def test_voice_gives_the_gujarati_translator_its_numbers_in_gujarati_words(
+    monkeypatch, _managed_pipeline
+):
+    """#613: voice's translator copies a number rather than translating its English
+    words, on the stream and the unary call. Chat, and voice to another language,
+    send the English as it is."""
+    from app.voice.sink import _voice_translation
+
+    sent = []
+    reply = _FakeResp(sse=_sse("ઠીક."), body={"choices": [{"text": "ઠીક."}]})
+
+    class _Recording(_FakeSession):
+        def post(self, *a, **k):
+            sent.append(k["json"]["prompt"])
+            return super().post(*a, **k)
+
+    monkeypatch.setattr(tr.aiohttp, "ClientSession", lambda *a, **k: _Recording(reply))
+    src = "The amount is seven thousand ninety seven rupees."
+
+    "".join([c async for c in _voice_translation(src, "gu", None)])
+    with tr.translation_channel("voice"):
+        await tr.translate_text(src, "english", "gujarati")
+        "".join([c async for c in tr.translate_text_stream_fast(src, "english", "hindi")])
+    "".join([c async for c in tr.translate_text_stream_fast(src, "english", "gujarati")])
+
+    voice_stream, voice_unary, voice_hindi, chat = sent
+    for prompt in (voice_stream, voice_unary):
+        assert "The amount is સાત હજાર સત્તાણું rupees." in prompt
+        assert "seven thousand" not in prompt
+    for prompt in (voice_hindi, chat):
+        assert src in prompt
 
 
 # ══════════════════════════════════════════════════════════════════════════════

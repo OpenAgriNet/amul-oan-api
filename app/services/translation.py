@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal, NamedTuple, Optional
+from helpers.gujarati_numbers import english_number_words_to_gujarati
 from helpers.utils import get_logger, normalize_voice_output
 from agents.tools.models.union import UNION_BANNED_MESSAGE_VARIANTS, union_banned_message
 from agents.tools.terms import get_mini_glossary_for_text, get_ambiguity_hints_for_query
@@ -707,7 +708,8 @@ _GU_NUMBER_WORDS_RULE = (
     "zero=શૂન્ય, one=એક, two=બે, three=ત્રણ, four=ચાર, five=પાંચ, six=છ, seven=સાત, eight=આઠ, nine=નવ. "
     "Do not round numbers or combine decimal digits into tens. "
     "Examples: one hundred thirty one point four two rupees -> એકસો એકત્રીસ પોઈન્ટ ચાર બે રૂપિયા; twenty six days -> છવ્વીસ દિવસ; "
-    "two thousand twenty six -> બે હજાર છવ્વીસ (never બે હજાર ચોવીસ, which is a different year)."
+    "two thousand twenty six -> બે હજાર છવ્વીસ (never બે હજાર ચોવીસ, which is a different year). "
+    "A number the source already gives in Gujarati words is exact: copy its words as they are."
 )
 _GU_GLOSSARY_OPTION_RULE = (
     "Glossary options joined with OR are alternatives. Choose exactly ONE contextually appropriate Gujarati expression "
@@ -818,12 +820,15 @@ def _script_only_request(tier, instruction: str, text: str, target_lang: str, ma
     """Prompt, grammar and output cap for this tier. A script-only tier gets the
     strict prompt, the grammar for its channel and target, and an output cap of
     twice the source (so a degenerate stream ends in seconds) up to 4096 (so a
-    long table is not cut at 2048 tokens, about 2,500 Gujarati characters). Any
-    other tier, or a target with no grammar, gets the shared instruction as is."""
+    long table is not cut at 2048 tokens, about 2,500 Gujarati characters), or up
+    to the tier's max_output_tokens when it sets one. Any other tier, or a target
+    with no grammar, gets the shared instruction as is, and the tier's
+    max_output_tokens, else ``max_tokens``."""
     code = LANG_CODES.get(target_lang.lower())
+    cap = min(tier.max_output_tokens(4096), 2 * len(text) + 64)
+    max_tokens = tier.max_output_tokens(max_tokens)
     if not tier.tier.target_script_only:
         return _TierRequest(instruction, None, max_tokens)
-    cap = min(4096, 2 * len(text) + 64)
     if _is_voice_channel():
         if code != "gu":
             return _TierRequest(instruction, None, max_tokens)
@@ -965,6 +970,14 @@ def _canned_union_ban_translation(text: str, target_lang: str) -> str | None:
     return union_banned_message(target_lang)
 
 
+def _voice_gu_numbers(text: str, target_lang: str) -> str:
+    """Voice's English for Gujarati with its numbers already in Gujarati words,
+    for the translator to copy (#613)."""
+    if _is_voice_channel() and LANG_CODES.get(target_lang.lower()) == "gu":
+        return english_number_words_to_gujarati(text)
+    return text
+
+
 # ── post-translation tier-chain adapter ───────────────────────────────────────
 # translate_text / translate_text_stream_fast route through the llm_core
 # POST_TRANSLATION chain: [TranslateGemma(LB), managed-LLM overflow]. Per tier the
@@ -996,7 +1009,7 @@ def _prepare_translation_inputs(text, source_lang, target_lang, max_output_chars
             gu_en_index=_voice_gu_en_index() if _is_voice_channel() else None,
         )
         if mini_glossary:
-            logger.info(f"Translation prompt: injected mini glossary ({len(mini_glossary.splitlines())} terms)")
+            logger.debug(f"Translation prompt: injected mini glossary ({len(mini_glossary.splitlines())} terms)")
     instruction = _build_translation_instruction(
         text, source_lang, target_lang,
         mini_glossary=mini_glossary, max_output_chars=max_output_chars, species=species,
@@ -1053,7 +1066,12 @@ async def _raw_translategemma_stream(
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                logger.error(f"Translation API error {response.status}: {error_text}")
+                # Raised to the fallback walker, which logs the tier failure.
+                logger.warning(
+                    "Translation API error status=%s body_chars=%s", response.status, len(error_text or ""),
+                    extra={"event": "translation_api_error", "step": "translation",
+                           "error_type": f"http_{response.status}"},
+                )
                 raise _TranslationHTTPError(response.status, error_text)
 
             buffer = b""
@@ -1195,7 +1213,12 @@ async def _raw_translategemma_unary(
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                logger.error(f"Translation API error {response.status}: {error_text}")
+                # Raised to the fallback walker, which logs the tier failure.
+                logger.warning(
+                    "Translation API error status=%s body_chars=%s", response.status, len(error_text or ""),
+                    extra={"event": "translation_api_error", "step": "translation",
+                           "error_type": f"http_{response.status}"},
+                )
                 raise _TranslationHTTPError(response.status, error_text)
 
             result = await response.json()
@@ -1300,6 +1323,7 @@ async def translate_text(
         return text
 
     _prot = _protected_output_triggers(text, target_lang)
+    text = _voice_gu_numbers(text, target_lang)
 
     instruction, tg_prompt = _prepare_translation_inputs(
         text, source_lang, target_lang, max_output_chars
@@ -1309,7 +1333,8 @@ async def translate_text(
     async def _run(tier):
         if tier.provider == "translategemma":
             return await _translategemma_unary(
-                tier.handle, tg_prompt, source_lang, target_lang, text, temperature, max_tokens,
+                tier.handle, tg_prompt, source_lang, target_lang, text, temperature,
+                tier.max_output_tokens(max_tokens),
                 served=tier, parent=parent,
             )
         req = _script_only_request(tier, instruction, text, target_lang, max_tokens)
@@ -1404,12 +1429,13 @@ async def pretranslate_with_tier(
     source_code = LANG_CODES.get(source_lang.lower(), source_lang.lower())
     system = _pretranslation_system_with_glossary(text)
     user = f"Translate this {source_name} ({source_code}) text to English.\n\n{text.strip()}"
+    cap = tier.max_output_tokens(max_tokens)
 
     async def _translate() -> str:
         if tier.provider == "anthropic":
             response = await tier.handle.messages.create(
                 model=tier.model_name,
-                max_tokens=max_tokens,
+                max_tokens=cap,
                 temperature=0.0,
                 system=system,
                 messages=[{"role": "user", "content": user}],
@@ -1423,7 +1449,7 @@ async def pretranslate_with_tier(
             return "".join(parts).strip()
         response = await tier.handle.chat.completions.create(
             model=tier.model_name,
-            max_completion_tokens=max_tokens,
+            max_completion_tokens=cap,
             temperature=0.0,
             messages=[
                 {"role": "system", "content": system},
@@ -1496,16 +1522,18 @@ async def translate_text_stream_fast(
         return
 
     _prot = _protected_output_triggers(text, target_lang)
+    text = _voice_gu_numbers(text, target_lang)
 
     instruction, tg_prompt = _prepare_translation_inputs(
         text, source_lang, target_lang, max_output_chars, species=species
     )
-    logger.info(f"Fast streaming translation {source_lang} -> {target_lang} via post-translation chain")
+    logger.debug(f"Fast streaming translation {source_lang} -> {target_lang} via post-translation chain")
 
     def _make_stream(tier):
         if tier.provider == "translategemma":
             return _translategemma_stream(
-                tier.handle, tg_prompt, source_lang, target_lang, text, temperature, max_tokens,
+                tier.handle, tg_prompt, source_lang, target_lang, text, temperature,
+                tier.max_output_tokens(max_tokens),
                 served=tier, parent=parent,
             )
         req = _script_only_request(tier, instruction, text, target_lang, max_tokens)

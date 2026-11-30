@@ -104,11 +104,14 @@ async def search_documents(query: str, top_k: int = 8) -> str:
     """
     try:
         normalized = _expand_veterinary_synonyms(_validate_search_query(query))
-        logger.info("Veterinary document search via Beckn query=%s", normalized)
+        logger.info("Veterinary document search via Beckn query_chars=%s", len(normalized or ""))
         return await network_search_documents(normalized, top_k)
     except ModelRetry:
         raise
     except Exception as exc:
-        logger.error("Veterinary document search failed for query=%s: %s", query, exc)
+        logger.error(
+            "Veterinary document search failed query_chars=%s: %s", len(query or ""), type(exc).__name__,
+            extra={"event": "vet_document_search_failed", "step": "search", "error_type": type(exc).__name__},
+        )
         report_tool("unavailable", f"document search: {reason(exc)}")
         raise ModelRetry("Error searching documents, please try again") from exc

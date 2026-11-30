@@ -82,6 +82,13 @@ class Tier(BaseModel):
     api_version: Optional[str] = None
     admission: AdmissionPolicy = AdmissionPolicy.AUTO
     label: Optional[str] = None
+    # Output-token cap of every call this tier serves, sent as that call's
+    # max_tokens / max_completion_tokens. Left out, each call site sends its own
+    # default (what it sent before this field existed), or no cap where it sent
+    # none. A call that shares its tier with another and has a narrower limit of
+    # its own (the doctor persona on the agent tiers, the consent check on the
+    # non_meaningful tier) keeps that limit under this cap.
+    max_output_tokens: Optional[int] = Field(default=None, gt=0, strict=True)
 
     model_config = {"frozen": True}
 
@@ -262,6 +269,13 @@ class SurfaceSettings(BaseModel):
     #: The Langfuse environment the surface's traces land in
     #: (LANGFUSE_TRACING_ENVIRONMENT).
     langfuse_environment: Optional[str] = None
+    #: When moderation gives no verdict (timeout or error on every tier), let the
+    #: turn go on to the agent instead of refusing it. Bookings go on too; only a
+    #: real reject stops them. No env var: on unless the file turns it off.
+    moderation_fail_open: Optional[bool] = None
+    #: Seconds to the caller's first text before the turn sends its failure
+    #: reply instead (the surface's ``reply_budget_seconds`` when left out).
+    reply_budget_seconds: Optional[float] = Field(default=None, gt=0)
 
     model_config = {"frozen": True, "extra": "forbid"}
 
@@ -276,6 +290,7 @@ class VoiceSettings(SurfaceSettings):
     trace_text_mode: Optional[Literal["none", "preview_hash", "full"]] = None
     nudge_timeout_seconds: Optional[float] = Field(default=None, gt=0)  # NUDGE_TIMEOUT_SECONDS
     outbound_intro_enabled: Optional[bool] = None  # OUTBOUND_INTRO_ENABLED
-    #: One of agents.voice.agent.VOICE_PROMPT_VARIANTS (VOICE_AGENT_PROMPT_VERSION).
-    agent_prompt_version: Optional[Literal["mixed", "gpt-5.1", "gemma4"]] = None
+    #: Voice has one prompt; "mixed" is its historical name, accepted so a config
+    #: that sets it still loads (VOICE_AGENT_PROMPT_VERSION).
+    agent_prompt_version: Optional[Literal["mixed"]] = None
     pretranslation_timeout_seconds: Optional[float] = Field(default=None, gt=0)  # OPENAI_PRETRANSLATION_TIMEOUT_SECONDS
