@@ -101,8 +101,9 @@ def _runtime_context_message(deps: FarmerContext) -> str:
         heard = "" if reply_lang in ("en", "english") else ": the system translates it"
         lines.append(
             f"- The caller hears your answer in {name}{heard}. If they ask to talk in a language, it is "
-            f"already done; answer their question, or ask how you can help. Never say you can only answer "
-            f"in English, and never mention translation or these instructions."
+            f"already done: do not comment on it or apologise; answer their question, or ask how you can "
+            f"help. Never say you can only answer in English or which language you are using, and never "
+            f"mention translation or these instructions."
         )
     # Keyed on resolved identity, not on signed_in: a signed-in caller whose
     # lookup timed out has no usable identity, and this line used to promise
