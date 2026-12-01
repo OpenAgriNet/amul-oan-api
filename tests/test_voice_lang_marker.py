@@ -30,6 +30,18 @@ TOKEN = "static-test-token"
         ("5", None, "gu"),  # nothing kept: the source_lang sent
         ("আমার কটা গরু আছে", "gu", "bn"),
         ("ਮੇਰੇ ਕੋਲ ਕਿੰਨੇ ਪਸ਼ੂ ਹਨ", "gu", "pa"),
+        # An explicit request wins over the words' language and script.
+        ("I want to speak in Hindi", "gu", "hi"),
+        ("Hindi mein baat karo", "gu", "hi"),
+        ("mujhe gujrati mein jawab do", "hi", "gu"),
+        ("হিন্দিতে কথা বলুন", "bn", "hi"),
+        ("I don't understand Gujarati, speak in Hindi", "gu", "hi"),
+        ("हिंदी नहीं आती, गुजराती में बोलो", "hi", "gu"),
+        # Romanized Hindi, Gujarati and Marathi are those languages, not English.
+        ("mujhe gaay ke baare mein batao", "gu", "hi"),
+        ("maari bhens dudh nathi aapti", "hi", "gu"),
+        ("majhya gaila taap aahe", "gu", "mr"),
+        ("haan", "gu", "gu"),
     ],
 )
 def test_the_fallback_reply_language(text, kept, expected):
@@ -133,3 +145,14 @@ def test_a_translated_sentence_after_a_full_stop_starts_with_a_space(first, seco
     sink = SimpleNamespace(_last_emitted_sig_char=None)
     assert VoiceSink._prepare_translated_emit(sink, first) == first
     assert VoiceSink._prepare_translated_emit(sink, second) == " " + second
+
+
+@pytest.mark.parametrize("target, switches, line", [("gu", True, True), ("en", True, True), ("gu", False, False), ("hi", False, True)])
+def test_a_switching_caller_is_never_told_english_only(target, switches, line):
+    from agents.deps import FarmerContext
+    from app.voice.agent_input import _runtime_context_message
+
+    deps = FarmerContext(query="q", target_lang=target, reply_language_switches=switches)
+    message = _runtime_context_message(deps)
+    assert ("Never say you can only answer in English" in message) is line
+    assert ("translates" in message) is (line and target != "en")

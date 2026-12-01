@@ -6,17 +6,26 @@ is only a hint: the reply language is identified from the caller's words, before
 the turn, so the marker goes out first and the whole turn (canned lines,
 pretranslation, the translator) uses it.
 
+The question is which language the caller wants the reply in, not which
+script the words came in: an explicit request ("I want to speak in Hindi",
+"Hindi mein baat karo", "ગુજરાતીમાં વાત કરો") wins over the language and script
+of the words, and romanized Hindi, Gujarati or Marathi is that language, not
+English.
+
 The identification is one plain-prompt call on the voice pre-translation tier
 (Gemma): the caller's words, the session's last reply language and the hint in;
 one language code out. No grammar or response format: a code is read from the
 text. When that call fails, times out or names no code, ``decide`` stands in,
 with no model:
 
-1. A language the caller names ("Hindi", "Gujarati" in any script, with case
-   endings): exactly one, and not next to a negation ("I don't know Gujarati").
+1. A language the caller asks for: a language name in any script or romanized
+   ("Hindi", "gujrati", "ગુજરાતીમાં", "হিন্দিতে"), after dropping the one a
+   negation points at ("I don't understand Gujarati, speak in Hindi" is Hindi;
+   "I don't know Gujarati" names none). Exactly one must remain.
 2. The language the words are in: by script, Devanagari as Hindi or Marathi by
-   their common words, Latin of three words or more as English. Too little to
-   tell ("ok", a number) gives nothing.
+   their common words; Latin of three words or more by common romanized Hindi,
+   Gujarati, Marathi and English words. Too little to tell ("ok", "haan", a
+   number, Latin words of none of those) gives nothing.
 3. The session's last reply language, kept in Redis per ``session_id``.
 4. The ``source_lang`` the caller sent.
 """
@@ -44,26 +53,39 @@ _NAMES_EN = {
 #: How long a call's reply language is kept; a call never outlives this.
 _TTL_SECONDS = 60 * 60 * 4
 
-# Language names, as speech-to-text writes them in each script. Matched inside a
-# word too, for case endings: ગુજરાતીમાં, मराठीत, ಕನ್ನಡದಲ್ಲಿ.
+# Language names, as speech-to-text writes them in each script (Devanagari,
+# Gujarati, Bengali, Gurmukhi, Kannada). Matched at the start of a word, for case
+# endings: ગુજરાતીમાં, मराठीत, ಕನ್ನಡದಲ್ಲಿ, হিন্দিতে.
 _NAMES = {
-    "hi": ("हिंदी", "हिन्दी", "હિન્દી", "હિંદી", "ಹಿಂದಿ"),
-    "mr": ("मराठी", "મરાઠી", "ಮರಾಠಿ"),
-    "gu": ("गुजराती", "ગુજરાતી", "ಗುಜರಾತಿ"),
-    "en": ("इंग्लिश", "अंग्रेजी", "अंग्रेज़ी", "इंग्रजी", "ઇંગ્લિશ", "ઈંગ્લિશ", "ઇંગ્લીશ", "અંગ્રેજી", "ಇಂಗ್ಲಿಷ್"),
-    "kn": ("कन्नड", "કન્નડ", "ಕನ್ನಡ"),    "bn": ("বাংলা", "বাঙালি", "बंगाली", "बांग्ला", "બંગાળી", "ਬੰਗਾਲੀ"),
-    "pa": ("ਪੰਜਾਬੀ", "पंजाबी", "પંજાબી", "পাঞ্জাবি"),
+    "hi": ("हिंदी", "हिन्दी", "હિન્દી", "હિંદી", "হিন্দি", "হিন্দী", "ਹਿੰਦੀ", "ಹಿಂದಿ"),
+    "mr": ("मराठी", "મરાઠી", "মারাঠি", "মারাঠী", "ਮਰਾਠੀ", "ಮರಾಠಿ"),
+    "gu": ("गुजराती", "ગુજરાતી", "গুজরাটি", "গুজরাতি", "ਗੁਜਰਾਤੀ", "ಗುಜರಾತಿ"),
+    "en": (
+        "इंग्लिश", "अंग्रेजी", "अंग्रेज़ी", "इंग्रजी", "ઇંગ્લિશ", "ઈંગ્લિશ", "ઇંગ્લીશ", "અંગ્રેજી",
+        "ইংরেজি", "ইংরেজী", "ইংলিশ", "ਅੰਗਰੇਜ਼ੀ", "ਅੰਗਰੇਜੀ", "ਇੰਗਲਿਸ਼", "ಇಂಗ್ಲಿಷ್",
+    ),
+    "kn": ("कन्नड", "કન્નડ", "কন্নড়", "কন্নড", "ਕੰਨੜ", "ಕನ್ನಡ"),
+    "bn": ("বাংলা", "বাঙালি", "বাঙ্গালি", "बंगाली", "बांग्ला", "બંગાળી", "ਬੰਗਾਲੀ", "ಬಂಗಾಳಿ"),
+    "pa": ("ਪੰਜਾਬੀ", "पंजाबी", "પંજાબી", "পাঞ্জাবি", "পাঞ্জাবী", "ಪಂಜಾಬಿ"),
 }
+# Romanized names, with the spellings speech-to-text uses ("gujrati", "panjabi").
 _LATIN_NAMES = {
-    "hi": "hindi", "mr": "marathi", "gu": "gujarati", "en": "english", "kn": "kannada",
-    "bn": "(?:bengali|bangla)", "pa": "punjabi",
+    "hi": "hindi", "mr": "marathi", "gu": "guj(?:a|e)?rati", "en": "(?:english|inglish|angrezi|angreji)",
+    "kn": "kannad", "bn": "(?:bengali|bangla|bangali)", "pa": "(?:punjabi|panjabi)",
 }
-_LATIN_NAME_RE = {code: re.compile(rf"\b{name}", re.IGNORECASE) for code, name in _LATIN_NAMES.items()}
-# A named language next to one of these is the one the caller does not want.
-_NEGATION_RE = re.compile(
-    r"नहीं|नही|नाही|નથી|નહીં|નહિ|ಇಲ್ಲ|ಬೇಡ|\bnot?\b|\bdon'?t\b|\bnahi\b|\bnahin\b",
-    re.IGNORECASE,
+_NAME_TOKEN_RE = {
+    code: re.compile("^(?:" + "|".join([*map(re.escape, names), _LATIN_NAMES[code]]) + ")", re.IGNORECASE)
+    for code, names in _NAMES.items()
+}
+# Words that negate the language name nearest them: "I don't understand Gujarati",
+# "हिंदी नहीं आती". An English negation points ahead on a tie, an Indian one back.
+_NEGATIONS_AHEAD = frozenset("not don't dont can't cant cannot never".split())
+_NEGATIONS_BACK = frozenset(
+    "नहीं नही नाही नको નથી નહીં નહિ নয় না নেই ਨਹੀਂ ಇಲ್ಲ ಬೇಡ nahi nahin nai nathi nahiye".split()
 )
+# Postpositions after a name ("Hindi mein", "ગુજરાતી માં") do not count as distance.
+_POSTPOSITIONS = frozenset("में मे मध्ये માં मा mein me ma maa mai ਵਿੱਚ vich te in".split())
+_TOKEN_RE = re.compile(r"[^\s,.;:!?।|\"()]+")
 
 _SCRIPTS = {
     "gu": re.compile(r"[\u0A80-\u0AFF]"),
@@ -72,7 +94,34 @@ _SCRIPTS = {
     "pa": re.compile(r"[\u0A00-\u0A7F]"),
     "deva": re.compile(r"[\u0900-\u097F]"),
 }
-_LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z']{2,}")
+# Common romanized words of one language, as speech-to-text writes them. Shared
+# words count for each language they belong to; the most hits win.
+_ROMAN_WORDS = {
+    "hi": frozenset(
+        "hai hain mein mujhe mujhko meri mera mere hamare hamari aapka aapki kya kaise kitna kitne kitni nahi nahin "
+        "batao bataiye bataye karo karu karun karna raha rahi rahe hoon hun ko ki ka ke se aur bhi gaay gai bhains "
+        "doodh dudh bukhar chahiye wala wali kyun kyon abhi baat baare jawab bolo"
+        .split()
+    ),
+    "gu": frozenset(
+        "che chhe nathi maari mari maru maro mara mane tame tamne tamaru shu kem ketla ketli ketlu aapti aapto aape "
+        "aapo ne nu ni thi ma maa vaat karo bhens bhes gaay dudh taav aave kevi rite ane khorak khati khay hatu hati "
+        "bolo javab"
+        .split()
+    ),
+    "mr": frozenset(
+        "aahe ahe aahet ahet majhya majhi majha maza mazi mazya mala tumhi tumchya kay kasa kashi kiti nahi naahi "
+        "ani gaila gaayla mhais mhashi mhashila sanga bola zhala zhali hota hoti taap"
+        .split()
+    ),
+    "en": frozenset(
+        "the is are am my i you we how what many much do does have has cow cows buffalo buffaloes milk not eating "
+        "please can will me to of in and for with it this that when why where which want speak talk reply answer "
+        "tell about give know understand don't dont"
+        .split()
+    ),
+}
 _WORD_RE = re.compile(r"[\u0900-\u097F]+")
 
 # Common words of one of the two Devanagari languages and not the other.
@@ -95,15 +144,38 @@ def marker(code: str) -> str:
 
 
 def requested_language(text: str) -> Optional[str]:
-    """The one reply language the caller names, unless negated; else None."""
-    named = {
-        code
-        for code, names in _NAMES.items()
-        if any(name in text for name in names) or _LATIN_NAME_RE[code].search(text)
-    }
-    if len(named) != 1 or _NEGATION_RE.search(text):
-        return None
-    return named.pop()
+    """The one reply language the caller asks for, else None.
+
+    Each negation drops the name nearest it (postpositions not counted), so
+    "I don't understand Gujarati, speak in Hindi" asks for Hindi and
+    "I don't know Gujarati" asks for none."""
+    tokens = [t for t in _TOKEN_RE.findall(text) if t.lower() not in _POSTPOSITIONS]
+    names: dict[int, str] = {}
+    for i, token in enumerate(tokens):
+        for code, pattern in _NAME_TOKEN_RE.items():
+            if pattern.match(token):
+                names[i] = code
+                break
+    for i, token in enumerate(tokens):
+        word = token.lower()
+        if word in _NEGATIONS_AHEAD or word in _NEGATIONS_BACK:
+            ahead = word in _NEGATIONS_AHEAD
+            # Nearest name; on a tie, ahead for English negations, back for Indian ones.
+            nearest = min(names, key=lambda j: (abs(j - i), (j < i) if ahead else (j > i)), default=None)
+            if nearest is not None and abs(nearest - i) <= 4:
+                del names[nearest]
+    wanted = set(names.values())
+    return wanted.pop() if len(wanted) == 1 else None
+
+
+def _romanized_language(text: str) -> Optional[str]:
+    """The language of Latin-letter words by their common words: hi, gu, mr or en."""
+    words = [w.lower() for w in _LATIN_WORD_RE.findall(text)]
+    hits = {code: sum(w in vocab for w in words) for code, vocab in _ROMAN_WORDS.items()}
+    best = max(hits, key=hits.get)
+    if hits[best] >= 2 and all(n < hits[best] for code, n in hits.items() if code != best):
+        return best
+    return None
 
 
 def _devanagari_language(text: str) -> Optional[str]:
@@ -129,7 +201,7 @@ def spoken_language(text: str) -> tuple[Optional[str], bool]:
             return _devanagari_language(text), True
         return script, False
     if len(_LATIN_WORD_RE.findall(text)) >= 3:
-        return "en", False
+        return _romanized_language(text), False
     return None, False
 
 
@@ -175,16 +247,19 @@ def decide(text: str, kept: Optional[str], source_lang: str) -> ReplyLanguage:
 
 
 _LID_SYSTEM_PROMPT = (
-    "You identify the language a phone caller wants the reply in. The caller's words come from speech-to-text "
-    "and are in one of: " + ", ".join(f"{c} ({n})" for c, n in _NAMES_EN.items()) + ". "
-    "Speech-to-text can write a language in another language's letters, for example Hindi words in Gujarati "
-    "letters or in Latin letters, so judge the words, not only the letters.\n"
+    "You decide which language a phone caller wants the reply in. The caller's words come from speech-to-text "
+    "and the reply language is one of: " + ", ".join(f"{c} ({n})" for c, n in _NAMES_EN.items()) + ". "
+    "Speech-to-text writes words in any letters: Hindi in Latin or Gujarati letters, Gujarati in Latin letters, "
+    "and so on. Judge the meaning of the words, never the letters.\n"
     "Rules, in order:\n"
-    "1. If the caller asks to talk in a language (for example 'speak in Hindi' or 'answer in Marathi', in any "
-    "language), answer that language. A language the caller says they do not understand is not a request for it.\n"
-    "2. Otherwise answer the language the caller is speaking. Hindi and Marathi share Devanagari letters: "
-    "decide by the words.\n"
-    "3. If the words are too few or too neutral to tell (a greeting, yes or no, ok, a number, a name), "
+    "1. If the caller asks to talk or be answered in a language, answer that language, whatever language and "
+    "letters the request itself is in: 'please answer in Hindi' is hi, 'Hindi mein samjhao' is hi, "
+    "'Gujarati please' is gu, 'मराठीत सांगा' is mr. A language the caller says they do not understand or do not "
+    "want is not a request for it.\n"
+    "2. Otherwise answer the language the caller is speaking. Hindi, Gujarati or Marathi written in Latin letters "
+    "is that language, not English: 'gaay ko kya khilana chahiye' is hi, 'bhens ne shu khavdavu' is gu. "
+    "Answer en only for English sentences. Hindi and Marathi share Devanagari letters: decide by the words.\n"
+    "3. If the words are too few or too neutral to tell (a greeting, yes, no, ok, haan, a number, a name), "
     "answer the previous reply language.\n"
     "Answer with the language code only: one of " + ", ".join(REPLY_LANGS) + ". No other words."
 )
