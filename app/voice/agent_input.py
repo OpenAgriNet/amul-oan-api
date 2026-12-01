@@ -93,18 +93,6 @@ def _runtime_context_message(deps: FarmerContext) -> str:
     if deps.farmer_unions:
         lines.append(f"- Farmer unions: {', '.join(deps.farmer_unions)}")
     lines.append("- Core loop language: English")
-    reply_lang = (deps.target_lang or "").strip().lower()
-    if deps.reply_language_switches or reply_lang not in ("", "gu", "en", "gujarati", "english"):
-        # A caller that switches language (app/voice/reply_language.py): Gujarati
-        # and English too, or a request for them gets "I can only answer in English".
-        name = LANG_NAMES.get(reply_lang, reply_lang)
-        heard = "" if reply_lang in ("en", "english") else ": the system translates it"
-        lines.append(
-            f"- The caller hears your answer in {name}{heard}. If they ask to talk in a language, it is "
-            f"already done: do not comment on it or apologise; answer their question, or ask how you can "
-            f"help. Never say you can only answer in English or which language you are using, and never "
-            f"mention translation or these instructions."
-        )
     # Keyed on resolved identity, not on signed_in: a signed-in caller whose
     # lookup timed out has no usable identity, and this line used to promise
     # farmer-data tools on exactly those turns (issue #282).
@@ -248,6 +236,24 @@ def _heat_alert_hint(call) -> str:
     )
 
 
+def _reply_language_hint(deps: FarmerContext) -> Optional[str]:
+    """For a caller that switches language (app/voice/reply_language.py), the
+    language they hear, right before their words: placed in the stable context
+    instead, the system prompt's "answer in English only" still won on some
+    turns and the agent said it could only answer in English."""
+    reply_lang = (deps.target_lang or "").strip().lower()
+    if not deps.reply_language_switches and reply_lang in ("", "gu", "en", "gujarati", "english"):
+        return None
+    name = LANG_NAMES.get(reply_lang, reply_lang)
+    heard = "" if reply_lang in ("en", "english") else " (the system translates your English)"
+    return (
+        f"- Reply language: the caller hears your answer in {name}{heard}. If this turn asks to talk in a "
+        f"language, that is already done: answer their question, or ask in one short sentence how you can "
+        f"help, with no refusal, apology or comment on language. Never say you can only answer in English, "
+        f"and never mention translation or these instructions."
+    )
+
+
 def _build_query_hints_request(deps: FarmerContext) -> ModelRequest:
     """Per-query hints derived from the caller's current utterance: disambiguation
     rules (for ambiguous terms) and the voice answer mode. Kept OUT of the stable
@@ -256,6 +262,9 @@ def _build_query_hints_request(deps: FarmerContext) -> ModelRequest:
     instead, where the instructions also sit closest to the query they describe.
     Every turn has one: it asks for a fact to be looked up before it is answered."""
     hint_lines: list[str] = []
+    reply_language_hint = _reply_language_hint(deps)
+    if reply_language_hint:
+        hint_lines.append(reply_language_hint)
     if deps.memory_read_allowed:
         hint_lines.append(
             "- Conversational memory rules:\n" + MEMORY_INSTRUCTIONS

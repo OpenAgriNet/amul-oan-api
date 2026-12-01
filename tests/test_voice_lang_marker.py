@@ -150,9 +150,11 @@ def test_a_translated_sentence_after_a_full_stop_starts_with_a_space(first, seco
 @pytest.mark.parametrize("target, switches, line", [("gu", True, True), ("en", True, True), ("gu", False, False), ("hi", False, True)])
 def test_a_switching_caller_is_never_told_english_only(target, switches, line):
     from agents.deps import FarmerContext
-    from app.voice.agent_input import _runtime_context_message
+    from app.voice.agent_input import _build_query_hints_request, _runtime_context_message
 
     deps = FarmerContext(query="q", target_lang=target, reply_language_switches=switches)
-    message = _runtime_context_message(deps)
-    assert ("Never say you can only answer in English" in message) is line
-    assert ("translates" in message) is (line and target != "en")
+    hints = _build_query_hints_request(deps).parts[0].content
+    assert ("Never say you can only answer in English" in hints) is line
+    assert ("translates" in hints) is (line and target != "en")
+    # Not in the stable context, so a switch does not break the cached prefix.
+    assert "Reply language" not in _runtime_context_message(deps)
