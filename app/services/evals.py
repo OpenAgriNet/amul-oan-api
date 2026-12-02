@@ -3,8 +3,9 @@
 A run is a Langfuse dataset run on the test-case dataset, named like weekly-<date>-<commit>.
 Each run item links one case to the trace of its last replayed turn, and the judges' scores
 sit on that trace as golden_<judge>, with the judge's reason in the comment. The case's other
-turns share that trace's session; each is matched to the case by its question. Nothing here
-writes to Langfuse, and what it returns is masked the way the case list is.
+turns share that trace's session; each is matched to the case by its question. A case is read
+as it was when the run recorded it, so an edit made since doesn't put a new reference next to an
+old reply. Nothing here writes to Langfuse, and what it returns is masked like the case list.
 
 judge_case is a test run: it scores one case of a run with one judge's latest prompt
 (golden-validation/<judge>) through LiteLLM, with the weekly run's settings, and returns the
@@ -120,6 +121,17 @@ async def _run_items(client: Any, name: str, run_name: str) -> list:
     return list(newest.values())
 
 
+async def _cases_at(client: Any, name: str, version: Any) -> dict:
+    """The dataset's cases as they were at that time, archived ones too, by id. Empty when
+    Langfuse can't say; the cases as they are now stand in."""
+    try:
+        items = await _pages(client.async_api.dataset_items.list, dataset_name=name, version=version)
+    except Exception as exc:
+        logger.warning("evals cases_at_unreadable version=%s error=%s", version, type(exc).__name__)
+        return {}
+    return {item.id: item for item in items}
+
+
 async def list_runs(client: Any, name: str) -> dict:
     """The dataset's runs, newest first."""
     try:
@@ -138,12 +150,12 @@ async def list_runs(client: Any, name: str) -> dict:
 async def run_detail(client: Any, name: str, run_name: str) -> dict:
     """One row per case of a run, each judge's latest score on it, and each judge's mean."""
     items = await _run_items(client, name, run_name)
-    active = {item.id: item for item in await cases.list_items(client, name)}
+    then = await _cases_at(client, name, max(i.created_at for i in items))
     gate = asyncio.Semaphore(_PARALLEL)
 
     async def row(run_item: Any) -> dict:
         async with gate:
-            item = active.get(run_item.dataset_item_id) or await cases.get_item(client, run_item.dataset_item_id)
+            item = then.get(run_item.dataset_item_id) or await cases.get_item(client, run_item.dataset_item_id)
             try:
                 trace = await client.async_api.trace.get(run_item.trace_id, fields="core,scores")
             except Exception as exc:  # one unreadable trace leaves the rest of the run readable
@@ -187,7 +199,7 @@ async def _replayed(client: Any, name: str, run_name: str, case_id: str) -> tupl
     run_item = next((i for i in await _run_items(client, name, run_name) if i.dataset_item_id == case_id), None)
     if run_item is None:
         raise NotFound(case_id)
-    item = await cases.get_item(client, case_id)
+    item = (await _cases_at(client, name, run_item.created_at)).get(case_id) or await cases.get_item(client, case_id)
     last = await api.trace.get(run_item.trace_id, fields="core,scores")
     traces = (await api.sessions.get(last.session_id)).traces if last.session_id else [last]
     traces = sorted(traces, key=lambda t: t.timestamp)

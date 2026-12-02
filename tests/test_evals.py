@@ -62,6 +62,7 @@ class FakeLangfuse:
                 score("user_feedback", 1, 5)]),
             "g1": trace("g1", "Q", "A", 4, session="s2", scores=[score("golden_brevity", 4, 10)]),
         }
+        self.edited = {}
         self.run_items = [NS(dataset_item_id=CASE_ID, trace_id="t2", created_at=at(30)),
                           NS(dataset_item_id=GONE_ID, trace_id="g1", created_at=at(31))]
         self.async_api = NS(
@@ -87,10 +88,12 @@ class FakeLangfuse:
     async def get_item(self, item_id):
         if item_id not in self.items:
             raise NotFound()
-        return self.items[item_id]
+        return self.edited[item_id][1] if item_id in self.edited else self.items[item_id]
 
     async def list_items(self, *, dataset_name, version, page, limit):
-        return paged(list(self.items.values()))
+        # An item edited later (self.edited: id -> (when, item)) shows its edit from then on.
+        return paged([self.edited[i][1] if i in self.edited and version >= self.edited[i][0] else item
+                      for i, item in self.items.items()])
 
     async def get_trace(self, trace_id, fields=None):
         return self.traces[trace_id]
@@ -110,7 +113,8 @@ class FakeLangfuse:
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(cases, "get_langfuse_client", FakeLangfuse)
+    langfuse = FakeLangfuse()
+    monkeypatch.setattr(cases, "get_langfuse_client", lambda: langfuse)
     monkeypatch.setattr(settings, "test_cases_raw_dataset", "cases")
     app = FastAPI()
     app.include_router(evals.router, prefix="/api")
@@ -144,6 +148,20 @@ def test_a_case_gives_each_turn_its_reference_reply_and_tools(client):
                                   "input": '{"scheme_name": null}', "output": "Rs 100"}]
     assert got["judges"]["brevity"]["score"] == 5
     assert client.get(f"/api/evals/runs/{RUN}/cases/{GONE_ID[:8]}/").status_code == 404
+
+
+def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client):
+    langfuse = cases.get_langfuse_client()
+    old = langfuse.items[CASE_ID]
+    turns = [{"role": "user", "content": "Q1, asked better"}, {"role": "assistant", "content": "R1, fixed"},
+             *old.input["turns"][2:]]
+    langfuse.edited[CASE_ID] = (at(40), NS(**{**vars(old), "input": {**old.input, "description": "Edited later",
+                                                                       "turns": turns}}))
+    row = {r["id"]: r for r in client.get(f"/api/evals/runs/{RUN}/").json()["cases"]}[CASE_ID]
+    assert row["description"] == "Farmer on ******3210"
+    got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
+    shown = [(t["question"], t["reference"], t["trace_id"]) for t in got["turns"]]
+    assert shown == [("Q1", "R1", "t1"), ("Q2", "R2", "t2")]
 
 
 def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(client, monkeypatch):
