@@ -51,7 +51,7 @@ class FakeLangfuse:
             input={"submitted_by": "yash", "language": "en", "persona": "farmer",
                    "description": "Farmer on 9876543210", "turns": turns})}
         tool = NS(type="TOOL", name="get_union_scheme_data", metadata={"amul.tool_status": "success"},
-                  level=NS(value="DEFAULT"), input={"scheme_name": None}, output="Rs 100", start_time=at(1))
+                  input={"scheme_name": None}, output="Rs 100", start_time=at(1))
         self.traces = {
             "t1": trace("t1", "Q1", "Call 9876543210", 1, tools=[tool]),
             "tx": trace("tx", "another call in the session", "noise", 2),
@@ -128,7 +128,7 @@ def test_a_case_gives_each_turn_its_reference_reply_and_tools(client):
     turns = got["turns"]
     assert [(t["question"], t["reference"], t["trace_id"]) for t in turns] == [("Q1", "R1", "t1"), ("Q2", "R2", "t2")]
     assert turns[0]["reply"] == "Call ******3210"
-    assert turns[0]["tools"] == [{"name": "get_union_scheme_data", "status": "success", "level": "DEFAULT",
+    assert turns[0]["tools"] == [{"name": "get_union_scheme_data", "status": "success",
                                   "input": '{"scheme_name": null}', "output": "Rs 100"}]
     assert got["judges"]["brevity"]["score"] == 5
     assert client.get(f"/api/evals/runs/{RUN}/cases/{GONE_ID[:8]}/").status_code == 404

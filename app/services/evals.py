@@ -131,7 +131,6 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
         return {
             **_case(item, run_item.dataset_item_id),
             "trace_id": run_item.trace_id,
-            "session_id": trace.session_id if trace else None,
             "judges": _judges(trace) if trace else {},
         }
 
@@ -153,7 +152,6 @@ def _tools(trace: Any) -> list:
             tools.append({
                 "name": obs.name,
                 "status": status,
-                "level": getattr(obs.level, "value", obs.level),
                 "input": _clip(obs.input, 300),
                 "output": _clip(obs.output, 600),
             })
@@ -179,16 +177,13 @@ async def case_result(client: Any, name: str, run_name: str, case_id: str) -> di
         elif turn.get("role") == "assistant" and pairs and pairs[-1]["reference"] is None:
             pairs[-1]["reference"] = _text(turn.get("content") or "")
 
-    # A turn is the first unused trace that asked its question. Should no question match
-    # (a trace that keeps its input in another shape), turns follow the traces in order.
+    # A turn is the first unused trace that asked its question; with none, it has no reply.
     unused, matched = list(traces), []
     for pair in pairs:
         hit = next((t for t in unused if _text(t.input).strip() == pair["question"].strip()), None)
         if hit is not None:
             unused.remove(hit)
         matched.append(hit)
-    if pairs and not any(matched):
-        matched = (traces + [None] * len(pairs))[:len(pairs)]
 
     gate = asyncio.Semaphore(_PARALLEL)
 

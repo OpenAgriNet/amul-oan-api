@@ -46,7 +46,7 @@ async def runs():
 @router.get("/runs/{run_name}/")
 async def run(run_name: str):
     """{run, summary: {cases, judges: {judge: {mean, scored}}}, cases: [{id, short, status,
-    category, tester, language, persona, description, trace_id, session_id,
+    category, tester, language, persona, description, trace_id,
     judges: {judge: {score, reason, prompt_version}}}]}."""
     return await _read(evals.run_detail, run_name)
 
@@ -54,6 +54,6 @@ async def run(run_name: str):
 @router.get("/runs/{run_name}/cases/{case_id}/")
 async def run_case(run_name: str, case_id: str):
     """{run, case, session_id, judges, turns: [{n, question, reference, reply, trace_id,
-    tools: [{name, status, level, input, output}]}]}. A turn whose trace is not found has
+    tools: [{name, status, input, output}]}]}. A turn whose trace is not found has
     reply and trace_id null."""
     return await _read(evals.case_result, run_name, case_id)
