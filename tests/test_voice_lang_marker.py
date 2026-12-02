@@ -140,6 +140,9 @@ KN_ACK = "ಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು ಕನ್ನ�
         # A sentence in another script, or cut at the token cap, is not used; the switch still is.
         ("en\nONLY\nठीक है, अब से मैं अंग्रेजी में बात करूंगी।", False, reply_language.Identified("en", True, None, True)),
         (f"kn\nONLY\n{KN_ACK[:20]}", True, reply_language.Identified("kn", True, None, True)),
+        # The sentence in the previous language first, then in the new one: the new one.
+        ("en\nMORE\nठीक है, अब से मैं अंग्रेजी में बात करूंगी।\nOkay, from now on I will speak in English.", False,
+         reply_language.Identified("en", True, "Okay, from now on I will speak in English.", False)),
         ("none", False, None),
     ],
 )

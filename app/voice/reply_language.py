@@ -390,9 +390,11 @@ def parse_identification(raw: str, *, cut_off: bool = False) -> Optional[Identif
         return Identified(code)
     flag = _FLAG_RE.match(rest[0])
     switch_only = bool(flag) and flag.group(1).lower() == "only"
-    ack = " ".join(rest[1:] if flag else rest)
-    ack = re.sub(r"[*_#`\"“”]+", "", ack).strip()
-    usable = ack and not cut_off and len(ack) <= _ACK_MAX_CHARS and _in_script(code, ack)
+    # The first sentence line in the reply language's script: the model sometimes
+    # writes the sentence in the previous language first, then in the new one.
+    sentences = (re.sub(r"[*_#`\"“”]+", "", line).strip() for line in (rest[1:] if flag else rest))
+    ack = next((line for line in sentences if line and _in_script(code, line)), None)
+    usable = ack and not cut_off and len(ack) <= _ACK_MAX_CHARS
     return Identified(code, switching=True, ack=ack if usable else None, switch_only=switch_only)
 
 
