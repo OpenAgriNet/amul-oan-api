@@ -325,6 +325,24 @@ def test_distinct_endpoints_collects_self_hosted_only():
     assert eps == {AGENT_EP, PRE_EP, TG_EP, overflow_ep}
 
 
+def test_tier_health_url_overrides_the_sibling_health(monkeypatch):
+    """A tier behind a gateway names the engine's /health: the poller checks that,
+    not the gateway's /health (401 without a key, which would open the breaker)."""
+    from app.tasks import health_poller as hp
+    from app.llm_core.config_model import NamedProfile, PipelineConfig, StepConfig
+
+    monkeypatch.setattr(hp, "_HEALTH_URLS", {})
+    gw = "http://litellm:4000/v1"
+    tier = Tier(provider=Provider.VLLM, model="gemma-4-31b-it", endpoint=gw, api_key_env="K",
+                health_url="http://engine:8020/health")
+    cfg = PipelineConfig(profiles=[NamedProfile(name="oss", weight=100,
+                                                steps={Step.AGENT: StepConfig(tiers=[tier])})],
+                         fallback_enabled=True)
+    assert hp._distinct_endpoints(cfg) == [gw]
+    assert hp._health_url(gw) == "http://engine:8020/health"
+    assert hp._health_url(PRE_EP) == PRE_EP.rsplit("/v1", 1)[0] + "/health"
+
+
 class _FakeResp:
     def __init__(self, status):
         self.status_code = status

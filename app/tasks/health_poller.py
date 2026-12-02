@@ -34,9 +34,17 @@ _POLLABLE_PROVIDERS = {Provider.VLLM, Provider.TRANSLATEGEMMA}
 _worker_task: Optional[asyncio.Task] = None
 
 
+# endpoint -> the ``health_url`` a tier sets for it (first one wins), filled while
+# the endpoints are collected.
+_HEALTH_URLS: dict[str, str] = {}
+
+
 def _health_url(endpoint: str) -> str:
-    """``http://host:8020/v1`` -> ``http://host:8020/health`` (strip trailing
+    """The tier's ``health_url`` for this endpoint if one is set, else
+    ``http://host:8020/v1`` -> ``http://host:8020/health`` (strip trailing
     ``/v1``, then append ``/health``)."""
+    if endpoint in _HEALTH_URLS:
+        return _HEALTH_URLS[endpoint]
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         base = base[: -len("/v1")].rstrip("/")
@@ -59,6 +67,8 @@ def _distinct_endpoints(pipeline) -> list[str]:
             for tier in plan.candidates:
                 if tier.provider in _POLLABLE_PROVIDERS and tier.endpoint:
                     seen.setdefault(tier.endpoint, None)
+                    if getattr(tier, "health_url", None):
+                        _HEALTH_URLS.setdefault(tier.endpoint, tier.health_url)
     return list(seen.keys())
 
 
