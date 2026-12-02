@@ -89,6 +89,11 @@ class Tier(BaseModel):
     # its own (the doctor persona on the agent tiers, the consent check on the
     # non_meaningful tier) keeps that limit under this cap.
     max_output_tokens: Optional[int] = Field(default=None, gt=0, strict=True)
+    # Where the health poller and the /health/ page check this tier's endpoint, when
+    # not at the endpoint's sibling ``/health``: a gateway in front of the engine
+    # answers its own ``/health`` with 401 (it needs a key), which would open the
+    # breaker on a healthy engine. Point it at the engine's ``/health``.
+    health_url: Optional[str] = None
 
     model_config = {"frozen": True}
 
