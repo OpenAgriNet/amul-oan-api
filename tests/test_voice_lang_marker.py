@@ -75,7 +75,8 @@ def static_client(world, monkeypatch):  # noqa: F811
     model = {"code": None}  # what the identification answers; None = it failed
 
     async def _identify(*_a):
-        return model["code"]
+        found = model["code"]
+        return reply_language.Identified(found) if isinstance(found, str) else found
 
     monkeypatch.setattr(reply_language, "identify", _identify)
     monkeypatch.setattr(settings, "voice_static_bearer_token", TOKEN)
@@ -124,6 +125,58 @@ def test_the_model_names_the_language_and_a_failed_call_falls_back(static_client
 @pytest.mark.parametrize("raw, code", [("hi", "hi"), (" Mr.\n", "mr"), ("bn", "bn"), ("none", None), ("", None)])
 def test_a_code_is_read_from_the_model_text(raw, code):
     assert reply_language.parse_code(raw) == code
+
+
+KN_ACK = "ಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ. ದಯವಿಟ್ಟು ಮುಂದುವರಿಸಿ."
+
+
+@pytest.mark.parametrize(
+    "raw, cut_off, expected",
+    [
+        ("hi", False, reply_language.Identified("hi")),
+        (f"kn\nONLY\n{KN_ACK}", False, reply_language.Identified("kn", True, KN_ACK, True)),
+        ("hi\nMORE\nठीक है, अब से मैं हिंदी में बात करूंगी।", False,
+         reply_language.Identified("hi", True, "ठीक है, अब से मैं हिंदी में बात करूंगी।", False)),
+        # A sentence in another script, or cut at the token cap, is not used; the switch still is.
+        ("en\nONLY\nठीक है, अब से मैं अंग्रेजी में बात करूंगी।", False, reply_language.Identified("en", True, None, True)),
+        (f"kn\nONLY\n{KN_ACK[:20]}", True, reply_language.Identified("kn", True, None, True)),
+        ("none", False, None),
+    ],
+)
+def test_the_switch_lines_are_read_from_the_model_text(raw, cut_off, expected):
+    assert reply_language.parse_identification(raw, cut_off=cut_off) == expected
+
+
+def test_a_switch_only_turn_is_answered_by_the_acknowledgement(static_client, world):  # noqa: F811
+    static_client.model["code"] = reply_language.Identified("kn", True, KN_ACK, True)
+    response = static_client("Kannada please")
+
+    assert response.text == f"<lang:kn> {KN_ACK}"  # no agent answer after it
+    ((_, messages),) = world["history_writes"]
+    assert [m.parts[0].content for m in messages] == [
+        "Please talk to me in Kannada.", "Okay, from now on I will speak in Kannada. Please go on.",
+    ]
+
+
+def test_a_switch_with_a_question_says_the_acknowledgement_then_the_answer(static_client, world):  # noqa: F811
+    ack = "Okay, from now on I will speak in English."
+    static_client.model["code"] = reply_language.Identified("en", True, ack, False)
+    response = static_client("English please, my cow has fever")
+
+    assert response.text == f"<lang:en> {ack} Give her water."
+    ((_, messages),) = world["history_writes"]
+    assert ack not in repr(messages)  # the agent's history is the agent's own words
+    # The next turn in the same language has no acknowledgement.
+    static_client.model["code"] = "en"
+    assert static_client("alright").text == "<lang:en> Give her water."
+
+
+def test_without_the_model_a_switch_gets_the_fixed_acknowledgement(static_client):
+    static_client.model["code"] = None
+    assert static_client("please answer in English from now").text == (
+        f"<lang:en> {reply_language.FIXED_ACKS['en']} Give her water."
+    )
+    assert static_client("alright").text == "<lang:en> Give her water."
 
 
 def test_chunks_end_on_whitespace():

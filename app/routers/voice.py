@@ -67,12 +67,16 @@ async def voice_endpoint(
     started_at = time.perf_counter()
     session_id = request.session_id or str(uuid.uuid4())
     source_lang, target_lang, lang_marker = request.source_lang, request.target_lang, None
+    lang_ack, switch_only = None, False
     if user_info.get("auth_type") == VOICE_STATIC_TOKEN_AUTH:
         lang = await reply_language.resolve(session_id, request.query or "", request.source_lang)
         source_lang, target_lang, lang_marker = lang.source, lang.code, lang.code
+        lang_ack, switch_only = lang.ack, lang.switch_only
         logger.info(
-            "Voice reply language - session_id: %s, reply_lang: %s, source: %s, reason: %s, changed: %s",
+            "Voice reply language - session_id: %s, reply_lang: %s, source: %s, reason: %s, changed: %s, "
+            "ack: %s, switch_only: %s, lid_ms: %.0f",
             session_id, lang.code, lang.source, lang.reason, lang.changed,
+            lang.ack_source or "none", lang.switch_only, lang.lid_ms,
         )
     # No caller phone or words in the log: only whether there is a caller, and the query's length.
     logger.info(
@@ -124,6 +128,8 @@ async def voice_endpoint(
                 history_messages=len(history),
             ),
             lang_marker=lang_marker,
+            lang_ack=lang_ack,
+            switch_only=switch_only,
         ),
         media_type="text/plain; charset=utf-8" if lang_marker else "text/event-stream",
         headers={"X-Accel-Buffering": "no"} if lang_marker else None,

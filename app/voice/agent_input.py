@@ -246,9 +246,11 @@ def _reply_language_hint(deps: FarmerContext) -> Optional[str]:
         return None
     name = LANG_NAMES.get(reply_lang, reply_lang)
     heard = "" if reply_lang in ("en", "english") else " (the system translates your English)"
+    # A switching caller has heard the switch acknowledged before this answer.
+    told = " and the caller has already been told so" if deps.reply_language_switches else ""
     return (
         f"- Reply language: the caller hears your answer in {name}{heard}. If this turn asks to talk in a "
-        f"language, that is already done: answer their question, or ask in one short sentence how you can "
+        f"language, that is already done{told}: answer their question, or ask in one short sentence how you can "
         f"help, with no refusal, apology or comment on language. Never say you can only answer in English, "
         f"and never mention translation or these instructions."
     )

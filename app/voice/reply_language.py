@@ -28,6 +28,14 @@ with no model:
    number, Latin words of none of those) gives nothing.
 3. The session's last reply language, kept in Redis per ``session_id``.
 4. The ``source_lang`` the caller sent.
+
+The same call says when the turn switches language: when the reply language
+differs from the session's last one, or the caller asks for a language. It then
+also writes a short acknowledgement in that language ("ಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು
+ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ."), spoken right after the marker, and whether the turn
+is only the switch request, in which case the acknowledgement is the whole
+reply. Without the model (``decide``), a switch gets a fixed acknowledgement
+(``FIXED_ACKS``) and the agent answers after it.
 """
 from __future__ import annotations
 
@@ -205,6 +213,30 @@ def spoken_language(text: str) -> tuple[Optional[str], bool]:
     return None, False
 
 
+#: Said right after the marker when the language switches and the model gave no
+#: acknowledgement (it failed, or named a new language without one). The agent
+#: answers after it, so it does not ask the caller to go on. Sarlaben is a woman:
+#: Hindi and Punjabi mark it here ("करूंगी", "ਕਰਾਂਗੀ"); the Gujarati, Marathi,
+#: Bengali and Kannada first-person future does not mark gender.
+FIXED_ACKS = {
+    "en": "Okay, from now on I will speak in English.",
+    "gu": "સારું, હવેથી હું ગુજરાતીમાં વાત કરીશ.",
+    "hi": "ठीक है, अब से मैं हिंदी में बात करूंगी।",
+    "mr": "ठीक आहे, आता मी मराठीत बोलेन.",
+    "bn": "ঠিক আছে, এখন থেকে আমি বাংলায় কথা বলব।",
+    "pa": "ਠੀਕ ਹੈ, ਹੁਣ ਤੋਂ ਮੈਂ ਪੰਜਾਬੀ ਵਿੱਚ ਗੱਲ ਕਰਾਂਗੀ।",
+    "kn": "ಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ.",
+}
+
+
+def switch_history(code: str) -> tuple[str, str]:
+    """(caller, assistant) lines a switch-only turn leaves in history, in English
+    like the rest of voice history, so the next turn's agent knows the switch was
+    asked for and confirmed."""
+    name = _NAMES_EN[code]
+    return f"Please talk to me in {name}.", f"Okay, from now on I will speak in {name}. Please go on."
+
+
 @dataclass(frozen=True)
 class ReplyLanguage:
     code: str  # the reply language, one of REPLY_LANGS
@@ -212,6 +244,12 @@ class ReplyLanguage:
     reason: str  # model | requested | spoken | session | source_lang (logged, no words)
     changed: bool  # differs from the session's last reply language
     lid_ms: float = 0.0  # time spent identifying it
+    #: Spoken right after the marker on a switch turn, in the reply language; None otherwise.
+    ack: Optional[str] = None
+    #: The turn is only the switch request: the acknowledgement is the whole reply.
+    switch_only: bool = False
+    #: Where the acknowledgement came from: model | fixed (logged, no words).
+    ack_source: Optional[str] = None
 
 
 def _key(session_id: str) -> str:
@@ -261,12 +299,43 @@ _LID_SYSTEM_PROMPT = (
     "Answer en only for English sentences. Hindi and Marathi share Devanagari letters: decide by the words.\n"
     "3. If the words are too few or too neutral to tell (a greeting, yes, no, ok, haan, a number, a name), "
     "answer the previous reply language.\n"
-    "Answer with the language code only: one of " + ", ".join(REPLY_LANGS) + ". No other words."
+    "Write your answer as plain lines, nothing else:\n"
+    "Line 1: the language code, one of " + ", ".join(REPLY_LANGS) + ".\n"
+    "The call is switching language when the caller asks to talk or be answered in a language, or when the code "
+    "differs from the previous reply language. When the previous reply language is none, the call is only starting "
+    "and is switching only if the caller asks for a language. When switching, two more lines follow:\n"
+    "Line 2: ONLY if the caller said nothing besides asking for the language (no question, no problem, no other "
+    "request), else MORE.\n"
+    "Line 3: one short sentence in the reply language (English for en, Gujarati for gu, and so on), in that "
+    "language's own script, said by Sarlaben, a woman (use feminine "
+    "forms where the language marks them), that from now on she will speak in that language. After ONLY, add a "
+    "few words asking the caller to go on. No quotes, emoji or markdown.\n"
+    "Otherwise write line 1 only and stop: a turn that is not switching has no line 2 or 3.\n"
+    "Example: previous reply language gu, caller said 'Kannada li heli':\n"
+    "kn\nONLY\nಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ. ದಯವಿಟ್ಟು ಮುಂದುವರಿಸಿ.\n"
+    "Example: previous reply language en, caller said 'meri bakri bimar hai, Hindi mein batao':\n"
+    "hi\nMORE\nठीक है, अब से मैं हिंदी में बात करूंगी।\n"
+    "Example: previous reply language gu, caller said 'english ma bolo ne':\n"
+    "en\nONLY\nOkay, from now on I will speak in English. Please go ahead.\n"
+    "Example: previous reply language mr, caller said 'theek aahe':\n"
+    "mr\n"
+    "Example: previous reply language none, caller said 'meri gaay ne khana chhod diya':\n"
+    "hi"
 )
 _CODE_RE = re.compile(r"\b(" + "|".join(REPLY_LANGS) + r")\b")
 #: The identification's budget: over it, ``decide`` answers instead.
 LID_TIMEOUT_SECONDS = 2.0
-LID_MAX_OUTPUT_TOKENS = 8
+#: A code alone is one or two tokens and the call stops there; a switch adds the
+#: flag and one short sentence. An answer cut at the cap loses its sentence.
+LID_MAX_OUTPUT_TOKENS = 80
+#: An acknowledgement longer than this is not the one short sentence asked for.
+_ACK_MAX_CHARS = 160
+_SCRIPT_OF = {
+    "en": re.compile(r"[A-Za-z]"), "gu": _SCRIPTS["gu"], "hi": _SCRIPTS["deva"], "mr": _SCRIPTS["deva"],
+    "bn": _SCRIPTS["bn"], "pa": _SCRIPTS["pa"], "kn": _SCRIPTS["kn"],
+}
+_FLAG_RE = re.compile(r"^\W*(only|more)\W*$", re.IGNORECASE)
+_LABEL_RE = re.compile(r"^\s*(?:line\s*\d\s*[:.-]\s*)", re.IGNORECASE)
 
 
 def _lid_messages(text: str, kept: Optional[str], hint: str) -> list[dict[str, str]]:
@@ -289,9 +358,48 @@ def parse_code(raw: str) -> Optional[str]:
     return found.group(1) if found else None
 
 
-async def identify(text: str, kept: Optional[str], hint: str, session_id: str) -> Optional[str]:
-    """The reply language from the voice pre-translation tier, or None when it
-    failed, timed out or named no code. One attempt, plain prompt."""
+@dataclass(frozen=True)
+class Identified:
+    """What the identification call said."""
+
+    code: str
+    #: The model said the call is switching language (it wrote line 2 or 3).
+    switching: bool = False
+    #: The model's acknowledgement, when usable: in the reply language's script,
+    #: one short sentence, not cut off at the token cap.
+    ack: Optional[str] = None
+    switch_only: bool = False
+
+
+def _in_script(code: str, text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and sum(bool(_SCRIPT_OF[code].match(ch)) for ch in letters) / len(letters) >= 0.8
+
+
+def parse_identification(raw: str, *, cut_off: bool = False) -> Optional[Identified]:
+    """The code on the first line, then the switch lines if any: a flag line
+    (ONLY or MORE) and the acknowledgement. None when the first line names no
+    code. ``cut_off``: the answer hit the token cap, so its sentence is dropped."""
+    lines = [_LABEL_RE.sub("", line).strip() for line in (raw or "").strip().splitlines()]
+    lines = [line for line in lines if line]
+    code = parse_code(lines[0]) if lines else None
+    if code is None:
+        return None
+    rest = lines[1:]
+    if not rest:
+        return Identified(code)
+    flag = _FLAG_RE.match(rest[0])
+    switch_only = bool(flag) and flag.group(1).lower() == "only"
+    ack = " ".join(rest[1:] if flag else rest)
+    ack = re.sub(r"[*_#`\"“”]+", "", ack).strip()
+    usable = ack and not cut_off and len(ack) <= _ACK_MAX_CHARS and _in_script(code, ack)
+    return Identified(code, switching=True, ack=ack if usable else None, switch_only=switch_only)
+
+
+async def identify(text: str, kept: Optional[str], hint: str, session_id: str) -> Optional[Identified]:
+    """The reply language, and on a switch the acknowledgement, from the voice
+    pre-translation tier; None when it failed, timed out or named no code. One
+    attempt, plain prompt."""
     from app.llm_core import Step
     from app.llm_core import context as llm_context
     from app.llm_core.config_model import StepClientKind
@@ -308,14 +416,15 @@ async def identify(text: str, kept: Optional[str], hint: str, session_id: str) -
             ),
             timeout=LID_TIMEOUT_SECONDS,
         )
-        raw = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        raw = choice.message.content or ""
     except Exception as exc:
         logger.warning("Reply language identification failed - session_id=%s error=%s", session_id, type(exc).__name__)
         return None
-    code = parse_code(raw)
-    if code is None:
+    found = parse_identification(raw, cut_off=getattr(choice, "finish_reason", None) == "length")
+    if found is None:
         logger.warning("Reply language identification named no code - session_id=%s output_chars=%s", session_id, len(raw))
-    return code
+    return found
 
 
 async def resolve(session_id: str, text: str, source_lang: str) -> ReplyLanguage:
@@ -333,15 +442,34 @@ async def resolve(session_id: str, text: str, source_lang: str) -> ReplyLanguage
     hint = (source_lang or "gu").strip().lower()
     started = time.perf_counter()
     fallback = decide(text or "", kept, hint)
-    code = await identify(text, kept, hint, session_id) if (text or "").strip() else None
+    found = await identify(text, kept, hint, session_id) if (text or "").strip() else None
     lid_ms = (time.perf_counter() - started) * 1000.0
-    if code is None:
-        lang = ReplyLanguage(fallback.code, fallback.source, fallback.reason, fallback.changed, lid_ms)
+    if found is None:
+        # No model: a switch is a new language or one asked for, and gets the
+        # fixed line; whether that is all the turn says needs the model, so the
+        # agent answers after it.
+        switching = fallback.changed or fallback.reason == "requested"
+        ack = FIXED_ACKS[fallback.code] if switching else None
+        lang = ReplyLanguage(
+            fallback.code, fallback.source, fallback.reason, fallback.changed, lid_ms,
+            ack=ack, ack_source="fixed" if ack else None,
+        )
     else:
+        code = found.code
+        changed = kept is not None and code != kept
         # Pretranslation reads the words' own language; English skips it.
         spoken, devanagari = spoken_language(text or "")
         source = spoken or ((code if code in ("hi", "mr") else "hi") if devanagari else code)
-        lang = ReplyLanguage(code, source, "model", kept is not None and code != kept, lid_ms)
+        if found.ack:
+            ack, ack_source, switch_only = found.ack, "model", found.switch_only
+        elif found.switching or changed:
+            # A switch with no usable sentence: the fixed one, then the agent.
+            ack, ack_source, switch_only = FIXED_ACKS[code], "fixed", False
+        else:
+            ack, ack_source, switch_only = None, None, False
+        lang = ReplyLanguage(
+            code, source, "model", changed, lid_ms, ack=ack, switch_only=switch_only, ack_source=ack_source
+        )
     try:
         await redis_client.set(key, lang.code, ex=_TTL_SECONDS)
     except Exception as exc:

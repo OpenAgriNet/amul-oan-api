@@ -1,10 +1,11 @@
-"""Voice's pre-turn classifiers: the six ways a call turn is answered without the agent.
+"""Voice's pre-turn classifiers: the ways a call turn is answered without the agent.
 
 Brought over from voice-oan-api (``app/services/voice.py`` at amul-dev
 ``3b19835``): the short-circuits at the top of ``stream_voice_message`` and the
 helpers they use. Detection rules, canned lines and history markers are voice's,
 unchanged. The order is voice's too, and it matters: the first match answers.
-The repeat check that runs before them is ours (``app/voice/duplicates.py``).
+The repeat check that runs before them is ours (``app/voice/duplicates.py``), and
+so is the language-switch acknowledgement after it (``app/voice/reply_language.py``).
 
 Each classifier returns the caller's text *before* voice's output normalizer,
 which applies to every emission that is not ``raw`` (see ``TextEmission.raw``).
@@ -369,6 +370,30 @@ async def _duplicate_request_classifier(turn: Turn) -> Optional[ClassifierResult
     return ClassifierResult(canned_text=answer, label="duplicate_request", raw=True, outcome="duplicate_request")
 
 
+async def _language_switch_classifier(turn: Turn) -> Optional[ClassifierResult]:
+    """A turn that only asks to switch the reply language: the acknowledgement
+    the identification wrote is the reply (app/voice/reply_language.py), so the
+    agent does not add a second "how can I help". History keeps the request and
+    the acknowledgement in English, like the rest of voice history."""
+    ack = turn.call.language_switch_ack if turn.call is not None else None
+    if not ack:
+        return None
+    from app.voice.reply_language import switch_history
+
+    logger.info(
+        "Language switch only; short-circuiting - session_id=%s process_id=%s reply_lang=%s",
+        turn.session_id, _process_id(turn), _caller_lang(turn),
+    )
+    return ClassifierResult(
+        canned_text=ack,
+        label="language_switch",
+        history_pair=_history_pair(*switch_history(_caller_lang(turn))),
+        # The caller was answered: a success, its route named by the label
+        # (a new outcome would need a turn.v1 contract version).
+        outcome="success",
+    )
+
+
 def voice_classifiers(render: RenderForCaller) -> tuple[Classifier, ...]:
     """Voice's chain, in voice's order, for ``SurfaceProfile.classifiers``, after
     the repeat check, which answers a repeat as the first answer was given.
@@ -378,6 +403,7 @@ def voice_classifiers(render: RenderForCaller) -> tuple[Classifier, ...]:
     """
     return (
         _duplicate_request_classifier,
+        _language_switch_classifier,
         _stt_signal_classifier,
         _hold_message_classifier,
         partial(_greeting_classifier, render=render),

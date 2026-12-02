@@ -103,6 +103,8 @@ async def stream_voice_message(
     background_tasks: BackgroundTasks,
     route: Optional[RouteTimings] = None,
     lang_marker: Optional[str] = None,
+    lang_ack: Optional[str] = None,
+    switch_only: bool = False,
 ) -> AsyncGenerator[str, None]:
     """The voice transport's adapter over ``run_turn``.
 
@@ -117,6 +119,14 @@ async def stream_voice_message(
     ``<lang:CODE> `` marker and the words follow in chunks that end on
     whitespace. The marker is the transport's: it is not in the turn, so not in
     history, translation, telemetry or the answer kept for a repeat.
+
+    ``lang_ack`` is the switch acknowledgement, already in the reply language.
+    With ``switch_only`` it is the turn's whole reply, answered by the language
+    switch classifier (in history and telemetry like any fixed reply). Otherwise
+    it is said right after the marker, before the agent starts, through the
+    same output normalizer and never translated; the agent's answer follows. It
+    is in the answer kept for a repeat (what the caller heard) but not in the
+    agent's history, which is the agent's own English.
     """
     call_type = _outbound.normalize_call_type(call_type)
     target = (target_lang or "gu").strip().lower()
@@ -132,6 +142,12 @@ async def stream_voice_message(
                 session_id, process_id, len(query or ""),
             )
         repeated_answer = await duplicates.answer_to_repeat(session_id, query)
+        # The outbound consent and heat-alert turns are answered by their own
+        # gates: an acknowledgement goes first there, but never replaces them.
+        switch_only = bool(lang_ack) and switch_only and not consent_turn and not heat_alert
+        if repeated_answer is not None:
+            # A repeat is said again as it was heard, acknowledgement included.
+            lang_ack, switch_only = None, False
         turn = Turn(
             query=query,
             session_id=session_id,
@@ -154,6 +170,7 @@ async def stream_voice_message(
                 trace_id=owner.trace_id if owner is not None else None,
                 utterance_id=owner.utterance_id if owner is not None else None,
                 repeated_answer=repeated_answer,
+                language_switch_ack=lang_ack if switch_only else None,
             ),
         )
         telemetry: Optional[VoiceTelemetry] = None
@@ -178,6 +195,12 @@ async def stream_voice_message(
         pending = ""  # with a marker: the words after the last whitespace, not yet sent
         if lang_marker:
             yield reply_language.marker(lang_marker)
+        if lang_ack and not switch_only:
+            (said,) = _render_voice_emission(TextEmission(lang_ack), target)
+            if said.strip():
+                said = said.strip() + " "
+                heard.append(said)
+                yield said
         # aclosing: a hang-up closes the turn now, so it records the disconnect
         # and releases the session rather than waiting for the event loop.
         async with aclosing(turn_stream) as emissions:
