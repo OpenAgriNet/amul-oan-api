@@ -1,0 +1,134 @@
+"""Golden-set run results (/api/evals/) with a fake Langfuse client. No network."""
+import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace as NS
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from langfuse.api import DatasetStatus
+
+os.environ.setdefault("OPENAI_API_KEY", "test-key")
+
+from app.auth.jwt_auth import get_chat_user  # noqa: E402
+from app.config import settings  # noqa: E402
+from app.routers import evals  # noqa: E402
+from app.services import test_cases as cases  # noqa: E402
+
+T0 = datetime(2026, 11, 28, 10, tzinfo=timezone.utc)
+RUN = "weekly-2026-11-28-884fa0c"
+CASE_ID = "11111111-1111-5111-8111-111111111111"
+GONE_ID = "22222222-2222-5222-8222-222222222222"
+
+
+class NotFound(Exception):
+    status_code = 404
+
+
+def at(minutes):
+    return T0 + timedelta(minutes=minutes)
+
+
+def paged(rows):
+    return NS(data=rows, meta=NS(total_pages=1))
+
+
+def score(name, value, minutes, comment=""):
+    return NS(name=name, value=value, timestamp=at(minutes), comment=comment, metadata={"prompt_version": 1})
+
+
+def trace(trace_id, question, reply, minutes, session="s1", scores=(), tools=()):
+    return NS(id=trace_id, input=question, output=reply, timestamp=at(minutes), session_id=session,
+              scores=list(scores), observations=list(tools))
+
+
+class FakeLangfuse:
+    def __init__(self):
+        turns = [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "R1"},
+                 {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "R2"}]
+        self.items = {CASE_ID: NS(
+            id=CASE_ID, status=DatasetStatus.ACTIVE, created_at=T0, metadata={"label": {"category": "union_schemes"}},
+            input={"submitted_by": "yash", "language": "en", "persona": "farmer",
+                   "description": "Farmer on 9876543210", "turns": turns})}
+        tool = NS(type="TOOL", name="get_union_scheme_data", metadata={"amul.tool_status": "success"},
+                  level=NS(value="DEFAULT"), input={"scheme_name": None}, output="Rs 100", start_time=at(1))
+        self.traces = {
+            "t1": trace("t1", "Q1", "Call 9876543210", 1, tools=[tool]),
+            "tx": trace("tx", "another call in the session", "noise", 2),
+            "t2": trace("t2", "Q2", "A2", 3, scores=[
+                score("golden_brevity", 3, 10, "first try"), score("golden_brevity", 5, 20, "rerun"),
+                score("user_feedback", 1, 5)]),
+            "g1": trace("g1", "Q", "A", 4, session="s2", scores=[score("golden_brevity", 4, 10)]),
+        }
+        self.run_items = [NS(dataset_item_id=CASE_ID, trace_id="t2", created_at=at(30)),
+                          NS(dataset_item_id=GONE_ID, trace_id="g1", created_at=at(31))]
+        self.async_api = NS(
+            datasets=NS(get=self.get_dataset, get_runs=self.get_runs),
+            dataset_run_items=NS(list=self.list_run_items),
+            dataset_items=NS(get=self.get_item, list=self.list_items),
+            trace=NS(get=self.get_trace),
+            sessions=NS(get=self.get_session),
+        )
+
+    async def get_dataset(self, name):
+        return NS(id="ds")
+
+    async def get_runs(self, *, dataset_name, page, limit):
+        return paged([NS(name="weekly-2026-11-21-abc1234", description=None, created_at=at(-10000)),
+                      NS(name=RUN, description="Golden set on dev", created_at=T0),
+                      NS(name="replay-20261106-perfarmer", description=None, created_at=at(-30000))])
+
+    async def list_run_items(self, *, dataset_id, run_name, page, limit):
+        return paged(self.run_items if run_name == RUN else [])
+
+    async def get_item(self, item_id):
+        if item_id not in self.items:
+            raise NotFound()
+        return self.items[item_id]
+
+    async def list_items(self, *, dataset_name, version, page, limit):
+        return paged(list(self.items.values()))
+
+    async def get_trace(self, trace_id, fields=None):
+        return self.traces[trace_id]
+
+    async def get_session(self, session_id):
+        return NS(traces=[t for t in self.traces.values() if t.session_id == session_id])
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(cases, "get_langfuse_client", FakeLangfuse)
+    monkeypatch.setattr(settings, "test_cases_raw_dataset", "cases")
+    app = FastAPI()
+    app.include_router(evals.router, prefix="/api")
+    app.dependency_overrides[get_chat_user] = lambda: {"phone": "1"}
+    return TestClient(app)
+
+
+def test_only_weekly_runs_are_listed_newest_first(client):
+    assert [r["name"] for r in client.get("/api/evals/runs/").json()["runs"]] == [RUN, "weekly-2026-11-21-abc1234"]
+    assert client.get("/api/evals/runs/replay-20261106-perfarmer/").status_code == 404
+
+
+def test_a_run_gives_each_judges_latest_score_per_case(client):
+    got = client.get(f"/api/evals/runs/{RUN}/").json()
+    rows = {r["short"]: r for r in got["cases"]}
+    case = rows[CASE_ID[:8]]
+    assert (case["category"], case["tester"], case["status"]) == ("union_schemes", "yash", "ACTIVE")
+    assert case["description"] == "Farmer on ******3210"
+    assert case["judges"] == {"brevity": {"score": 5, "reason": "rerun", "prompt_version": 1}}
+    assert rows[GONE_ID[:8]]["status"] == "MISSING"
+    assert got["summary"] == {"cases": 2, "judges": {"brevity": {"mean": 4.5, "scored": 2}}}
+    assert client.get("/api/evals/runs/no-such-run/").status_code == 404
+
+
+def test_a_case_gives_each_turn_its_reference_reply_and_tools(client):
+    got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
+    turns = got["turns"]
+    assert [(t["question"], t["reference"], t["trace_id"]) for t in turns] == [("Q1", "R1", "t1"), ("Q2", "R2", "t2")]
+    assert turns[0]["reply"] == "Call ******3210"
+    assert turns[0]["tools"] == [{"name": "get_union_scheme_data", "status": "success", "level": "DEFAULT",
+                                  "input": '{"scheme_name": null}', "output": "Rs 100"}]
+    assert got["judges"]["brevity"]["score"] == 5
+    assert client.get(f"/api/evals/runs/{RUN}/cases/{GONE_ID[:8]}/").status_code == 404
