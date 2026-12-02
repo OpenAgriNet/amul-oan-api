@@ -3,15 +3,22 @@
 A run is a Langfuse dataset run on the test-case dataset, named like weekly-<date>-<commit>.
 Each run item links one case to the trace of its last replayed turn, and the judges' scores
 sit on that trace as golden_<judge>, with the judge's reason in the comment. The case's other
-turns share that trace's session; each is matched to the case by its question. This module
-only reads, and masks what it returns the way the case list does.
+turns share that trace's session; each is matched to the case by its question. Nothing here
+writes to Langfuse, and what it returns is masked the way the case list is.
+
+judge_case is a test run: it scores one case of a run with one judge's latest prompt
+(golden-validation/<judge>) through LiteLLM, with the weekly run's settings, and returns the
+verdict without saving it, so a judge can be tried before its scores are trusted.
 
 Only weekly-* runs are served: they replay the cases as fake fixture farmers. Other runs on the
 dataset (judge experiments, early replays) may hold other data and stay in Langfuse.
 """
 import asyncio
 import json
+import re
 import statistics
+import time
+import urllib.parse
 from typing import Any
 
 from app.services import test_cases as cases
@@ -21,7 +28,22 @@ logger = get_logger(__name__)
 
 RUN_PREFIX = "weekly-"
 JUDGE_PREFIX = "golden_"
+JUDGE_PROMPT_PREFIX = "golden-validation/"
 _PARALLEL = 8  # Langfuse reads at a time
+# The judge prompts' own scope rules, applied before the model is asked, as in the weekly run:
+# these judge only Gujarati cases, and persona adherence only Gujarati farmer cases.
+_SCOPE = {
+    "fluency": {"language": "gu"},
+    "language_purity": {"language": "gu"},
+    "persona_adherence": {"language": "gu", "persona": "farmer"},
+}
+_VERDICTS = {"1", "2", "3", "4", "5", "not_applicable", "insufficient_evidence"}
+# Judge calls spend model time, and any dev login can make them: a few at a time for the whole
+# process, and a cap per person per hour (a full test run of 75 cases fits several times).
+_JUDGE_CALLS = 4
+_JUDGE_CALLS_PER_HOUR = 400
+_judging = None
+_calls: dict = {}
 
 
 class NotFound(Exception):
@@ -158,8 +180,9 @@ def _tools(trace: Any) -> list:
     return tools
 
 
-async def case_result(client: Any, name: str, run_name: str, case_id: str) -> dict:
-    """One case of a run, turn by turn: question, reference, reply and the tools behind it."""
+async def _replayed(client: Any, name: str, run_name: str, case_id: str) -> tuple:
+    """A case of a run: its dataset item, its last-turn trace, its (question, reference) pairs,
+    and for each pair the trace of the run that asked that question, or None."""
     api = client.async_api
     run_item = next((i for i in await _run_items(client, name, run_name) if i.dataset_item_id == case_id), None)
     if run_item is None:
@@ -184,7 +207,13 @@ async def case_result(client: Any, name: str, run_name: str, case_id: str) -> di
         if hit is not None:
             unused.remove(hit)
         matched.append(hit)
+    return item, last, pairs, matched
 
+
+async def case_result(client: Any, name: str, run_name: str, case_id: str) -> dict:
+    """One case of a run, turn by turn: question, reference, reply and the tools behind it."""
+    api = client.async_api
+    item, last, pairs, matched = await _replayed(client, name, run_name, case_id)
     gate = asyncio.Semaphore(_PARALLEL)
 
     async def full(trace: Any) -> Any:
@@ -209,3 +238,72 @@ async def case_result(client: Any, name: str, run_name: str, case_id: str) -> di
         "judges": _judges(last),
         "turns": turns,
     }
+
+
+async def list_judges(client: Any, name: str) -> dict:
+    """The judges in Langfuse (golden-validation/<judge> prompts) and each one's latest version."""
+    metas = await _pages(client.async_api.prompts.list)
+    judges = [
+        {"id": m.name[len(JUDGE_PROMPT_PREFIX):], "version": max(m.versions) if m.versions else None}
+        for m in metas if m.name.startswith(JUDGE_PROMPT_PREFIX)
+    ]
+    return {"judges": sorted(judges, key=lambda j: j["id"])}
+
+
+def judge_allowed(user: str) -> bool:
+    """Counts one judge call for this person; False once they reached this hour's cap."""
+    now = time.monotonic()
+    recent = [t for t in _calls.get(user, []) if now - t < 3600]
+    allowed = len(recent) < _JUDGE_CALLS_PER_HOUR
+    _calls[user] = recent + [now] if allowed else recent
+    return allowed
+
+
+def _verdict(reply: Any) -> tuple:
+    match = re.search(r"\{.*\}", reply if isinstance(reply, str) else "", re.S)
+    try:
+        data = json.loads(match.group(0)) if match else {}
+    except ValueError:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    score = str(data.get("score", "")).strip()
+    return (score if score in _VERDICTS else None), str(data.get("reason") or data.get("reasoning") or "")[:600]
+
+
+async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge: str) -> dict:
+    """A test run of one judge on one case of a run: {judge, score, reason, prompt_version}.
+    score is "1".."5", not_applicable or insufficient_evidence, or null for a reply the judge
+    didn't give in its format. Nothing is saved."""
+    global _judging
+    if not isinstance(judge, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", judge):
+        raise NotFound(str(judge))
+    try:
+        prompt = await client.async_api.prompts.get(
+            urllib.parse.quote(JUDGE_PROMPT_PREFIX + judge, safe=""), label="latest")
+    except Exception as exc:
+        if getattr(exc, "status_code", None) == 404:
+            raise NotFound(judge) from exc
+        raise
+    item, _, _, matched = await _replayed(client, name, run_name, case_id)
+    body = item.input if item is not None and isinstance(item.input, dict) else {}
+    language, persona = str(body.get("language") or ""), str(body.get("persona") or "")
+    result = {"judge": judge, "prompt_version": prompt.version}
+    if any({"language": language, "persona": persona}[key] != value for key, value in _SCOPE.get(judge, {}).items()):
+        reason = "Out of this judge's scope (language or persona); not sent to it."
+        return {**result, "score": "not_applicable", "reason": reason}
+    # The conversation as the run had it: each question as sent and the reply given.
+    turns = []
+    for trace in matched:
+        if trace is not None:
+            turns += [{"role": "user", "content": _text(trace.input)},
+                      {"role": "assistant", "content": _text(trace.output)}]
+    if not turns:
+        return {**result, "score": None, "reason": "No reply of this run was found for the case."}
+    filled = (prompt.prompt.replace("{{turns}}", json.dumps(turns, ensure_ascii=False, separators=(",", ":")))
+              .replace("{{language}}", language).replace("{{persona}}", persona))
+    if _judging is None:
+        _judging = asyncio.Semaphore(_JUDGE_CALLS)
+    async with _judging:
+        reply = await cases._complete(filled, role="system", json_mode=False, max_tokens=512)
+    score, reason = _verdict(reply)
+    return {**result, "score": score, "reason": cases.mask(reason)}

@@ -1,5 +1,6 @@
 """Golden-set run results (/api/evals/) with a fake Langfuse client. No network."""
 import os
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
 
@@ -13,6 +14,7 @@ os.environ.setdefault("OPENAI_API_KEY", "test-key")
 from app.auth.jwt_auth import get_chat_user  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.routers import evals  # noqa: E402
+from app.services import evals as evals_service  # noqa: E402
 from app.services import test_cases as cases  # noqa: E402
 
 T0 = datetime(2026, 11, 28, 10, tzinfo=timezone.utc)
@@ -68,6 +70,7 @@ class FakeLangfuse:
             dataset_items=NS(get=self.get_item, list=self.list_items),
             trace=NS(get=self.get_trace),
             sessions=NS(get=self.get_session),
+            prompts=NS(list=self.list_prompts, get=self.get_prompt),
         )
 
     async def get_dataset(self, name):
@@ -94,6 +97,15 @@ class FakeLangfuse:
 
     async def get_session(self, session_id):
         return NS(traces=[t for t in self.traces.values() if t.session_id == session_id])
+
+    async def list_prompts(self, *, page, limit):
+        return paged([NS(name="golden-validation/fluency", versions=[1]), NS(name="labeller", versions=[2]),
+                      NS(name="golden-validation/brevity", versions=[1, 3])])
+
+    async def get_prompt(self, name, label=None):
+        if name != urllib.parse.quote("golden-validation/brevity", safe=""):
+            raise NotFound()
+        return NS(prompt="Judge in {{language}} for a {{persona}}: {{turns}}", version=3)
 
 
 @pytest.fixture
@@ -132,3 +144,33 @@ def test_a_case_gives_each_turn_its_reference_reply_and_tools(client):
                                   "input": '{"scheme_name": null}', "output": "Rs 100"}]
     assert got["judges"]["brevity"]["score"] == 5
     assert client.get(f"/api/evals/runs/{RUN}/cases/{GONE_ID[:8]}/").status_code == 404
+
+
+def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(client, monkeypatch):
+    sent = []
+
+    async def complete(prompt, role="user", json_mode=True, max_tokens=None):
+        sent.append((prompt, role, json_mode, max_tokens))
+        return '{"score": "4", "reasoning": "Clear, but call 9876543210 first."}'
+
+    monkeypatch.setattr(cases, "_complete", complete)
+    monkeypatch.setenv("SCENARIO_GEMMA_BASE_URL", "http://llm")
+    monkeypatch.setenv("LITELLM_API_KEY", "x")
+    judges = client.get("/api/evals/judges/").json()["judges"]
+    assert judges == [{"id": "brevity", "version": 3}, {"id": "fluency", "version": 1}]
+    url = f"/api/evals/runs/{RUN}/cases/{CASE_ID}/judge/"
+    got = client.post(url, json={"judge": "brevity"}).json()
+    assert got == {"judge": "brevity", "prompt_version": 3, "score": "4", "reason": "Clear, but call ******3210 first."}
+    # The judge sees the run's own questions and replies, unmasked, as the weekly run sent them.
+    prompt, role, json_mode, max_tokens = sent[0]
+    assert prompt.startswith("Judge in en for a farmer: ") and (role, json_mode, max_tokens) == ("system", False, 512)
+    assert '{"role":"assistant","content":"Call 9876543210"}' in prompt and "another call" not in prompt
+    # A judge scoped to Gujarati cases never sends this English case to the model.
+    monkeypatch.setattr(evals_service, "_SCOPE", {"brevity": {"language": "gu"}})
+    assert client.post(url, json={"judge": "brevity"}).json()["score"] == "not_applicable" and len(sent) == 1
+    assert client.post(url, json={"judge": "politeness"}).status_code == 404
+    assert client.post(url, json={}).status_code == 400
+    monkeypatch.setattr(evals_service, "_JUDGE_CALLS_PER_HOUR", 0)
+    assert client.post(url, json={"judge": "brevity"}).status_code == 429
+    monkeypatch.delenv("LITELLM_API_KEY")
+    assert client.post(url, json={"judge": "brevity"}).status_code == 503
