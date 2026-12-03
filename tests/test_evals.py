@@ -49,7 +49,8 @@ class FakeLangfuse:
         turns = [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "R1"},
                  {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "R2"}]
         self.items = {CASE_ID: NS(
-            id=CASE_ID, status=DatasetStatus.ACTIVE, created_at=T0, metadata={"label": {"category": "union_schemes"}},
+            id=CASE_ID, status=DatasetStatus.ACTIVE, created_at=T0, updated_at=T0,
+            metadata={"label": {"category": "union_schemes"}},
             input={"submitted_by": "yash", "language": "en", "persona": "farmer",
                    "description": "Farmer on 9876543210", "turns": turns})}
         tool = NS(type="TOOL", name="get_union_scheme_data", metadata={"amul.tool_status": "success"},
@@ -148,15 +149,22 @@ def test_a_case_gives_each_turn_its_reference_reply_and_tools(client):
                                   "input": '{"scheme_name": null}', "output": "Rs 100"}]
     assert got["judges"]["brevity"]["score"] == 5
     assert client.get(f"/api/evals/runs/{RUN}/cases/{GONE_ID[:8]}/").status_code == 404
+    # Two answers in a row make one reference.
+    turns = cases.get_langfuse_client().items[CASE_ID].input["turns"]
+    turns.insert(2, {"role": "assistant", "content": "R1, then more"})
+    got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
+    assert [t["reference"] for t in got["turns"]] == ["R1\n\nR1, then more", "R2"]
 
 
-def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client):
+# Edited after the run, or while it went on (after this case's turn, before the run's last one).
+@pytest.mark.parametrize("edited_at", [40, 30.5])
+def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client, edited_at):
     langfuse = cases.get_langfuse_client()
     old = langfuse.items[CASE_ID]
     turns = [{"role": "user", "content": "Q1, asked better"}, {"role": "assistant", "content": "R1, fixed"},
              *old.input["turns"][2:]]
-    langfuse.edited[CASE_ID] = (at(40), NS(**{**vars(old), "input": {**old.input, "description": "Edited later",
-                                                                       "turns": turns}}))
+    langfuse.edited[CASE_ID] = (at(edited_at), NS(**{**vars(old), "updated_at": at(edited_at), "input": {
+        **old.input, "description": "Edited later", "turns": turns}}))
     row = {r["id"]: r for r in client.get(f"/api/evals/runs/{RUN}/").json()["cases"]}[CASE_ID]
     assert row["description"] == "Farmer on ******3210"
     got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
@@ -183,6 +191,10 @@ def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(cl
     prompt, role, json_mode, max_tokens = sent[0]
     assert prompt.startswith("Judge in en for a farmer: ") and (role, json_mode, max_tokens) == ("system", False, 512)
     assert '{"role":"assistant","content":"Call 9876543210"}' in prompt and "another call" not in prompt
+    # A question the run has no reply to leaves the case unjudged, not judged on the rest.
+    cases.get_langfuse_client().traces["t1"] = trace("t1", "Q1, never asked", "x", 1)
+    got = client.post(url, json={"judge": "brevity"}).json()
+    assert got["score"] is None and "no reply" in got["reason"] and len(sent) == 1
     # A judge scoped to Gujarati cases never sends this English case to the model.
     monkeypatch.setattr(evals_service, "_SCOPE", {"brevity": {"language": "gu"}})
     assert client.post(url, json={"judge": "brevity"}).json()["score"] == "not_applicable" and len(sent) == 1

@@ -157,6 +157,10 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
     async def row(run_item: Any) -> dict:
         async with gate:
             item = then.get(run_item.dataset_item_id) or await cases.get_item(client, run_item.dataset_item_id)
+            # A case edited while the run went on shows as it was at its own turn, as its detail does.
+            changed = getattr(item, "updated_at", None)
+            if changed is not None and changed > run_item.created_at:
+                item = (await _cases_at(client, name, run_item.created_at)).get(item.id) or item
             try:
                 trace = await client.async_api.trace.get(run_item.trace_id, fields="core,scores")
             except Exception as exc:  # one unreadable trace leaves the rest of the run readable
@@ -210,8 +214,9 @@ async def _replayed(client: Any, name: str, run_name: str, case_id: str) -> tupl
     for turn in body.get("turns") or []:
         if turn.get("role") == "user":
             pairs.append({"question": _text(turn.get("content") or ""), "reference": None})
-        elif turn.get("role") == "assistant" and pairs and pairs[-1]["reference"] is None:
-            pairs[-1]["reference"] = _text(turn.get("content") or "")
+        elif turn.get("role") == "assistant" and pairs:  # answers in a row make one reference
+            answer, before = _text(turn.get("content") or ""), pairs[-1]["reference"]
+            pairs[-1]["reference"] = answer if before is None else f"{before}\n\n{answer}"
 
     # A turn is the first unused trace that asked its question; with none, it has no reply.
     unused, matched = list(traces), []
@@ -302,7 +307,8 @@ async def _judge(client: Any, judge: str, turns: list, language: str, persona: s
         reason = "Out of this judge's scope (language or persona); not sent to it."
         return {**result, "score": "not_applicable", "reason": reason}
     if not turns:  # only a run's case can come without one: the route refuses an empty conversation
-        return {**result, "score": None, "reason": "No reply of this run was found for the case."}
+        return {**result, "score": None, "reason": "Some questions of this case got no reply in the run, so it "
+                                                   "was not judged."}
     filled = (prompt.prompt.replace("{{turns}}", json.dumps(turns, ensure_ascii=False, separators=(",", ":")))
               .replace("{{language}}", language).replace("{{persona}}", persona))
     if _judging is None:
@@ -317,10 +323,11 @@ async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge:
     """A test run of one judge on one case of a run, as the run replayed it."""
     item, _, _, matched = await _replayed(client, name, run_name, case_id)
     body = item.input if item is not None and isinstance(item.input, dict) else {}
-    # The conversation as the run had it: each question as sent and the reply given.
+    # The conversation as the run had it: each question as sent and the reply given. A question
+    # the run has no reply to leaves the case unjudged, rather than judged on the rest of it.
     turns = []
-    for trace in matched:
-        if trace is not None:
+    if all(trace is not None for trace in matched):
+        for trace in matched:
             turns += [{"role": "user", "content": _text(trace.input)},
                       {"role": "assistant", "content": _text(trace.output)}]
     return await _judge(client, judge, turns, str(body.get("language") or ""), str(body.get("persona") or ""))
