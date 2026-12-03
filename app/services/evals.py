@@ -10,6 +10,7 @@ old reply. Nothing here writes to Langfuse, and what it returns is masked like t
 judge_case is a test run: it scores one case of a run with one judge's latest prompt
 (golden-validation/<judge>) through LiteLLM, with the weekly run's settings, and returns the
 verdict without saving it, so a judge can be tried before its scores are trusted.
+judge_conversation does the same on a conversation given to it instead of a run's.
 
 Only weekly-* runs are served: they replay the cases as fake fixture farmers. Other runs on the
 dataset (judge experiments, early replays) may hold other data and stay in Langfuse.
@@ -282,10 +283,10 @@ def _verdict(reply: Any) -> tuple:
     return (score if score in _VERDICTS else None), str(data.get("reason") or data.get("reasoning") or "")[:600]
 
 
-async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge: str) -> dict:
-    """A test run of one judge on one case of a run: {judge, score, reason, prompt_version}.
-    score is "1".."5", not_applicable or insufficient_evidence, or null for a reply the judge
-    didn't give in its format. Nothing is saved."""
+async def _judge(client: Any, judge: str, turns: list, language: str, persona: str) -> dict:
+    """One judge's latest prompt on a conversation, with the weekly run's settings: {judge, score,
+    reason, prompt_version}. score is "1".."5", not_applicable or insufficient_evidence, or null for
+    a reply the judge didn't give in its format. Nothing is saved."""
     global _judging
     if not isinstance(judge, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", judge):
         raise NotFound(str(judge))
@@ -296,20 +297,11 @@ async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge:
         if getattr(exc, "status_code", None) == 404:
             raise NotFound(judge) from exc
         raise
-    item, _, _, matched = await _replayed(client, name, run_name, case_id)
-    body = item.input if item is not None and isinstance(item.input, dict) else {}
-    language, persona = str(body.get("language") or ""), str(body.get("persona") or "")
     result = {"judge": judge, "prompt_version": prompt.version}
     if any({"language": language, "persona": persona}[key] != value for key, value in _SCOPE.get(judge, {}).items()):
         reason = "Out of this judge's scope (language or persona); not sent to it."
         return {**result, "score": "not_applicable", "reason": reason}
-    # The conversation as the run had it: each question as sent and the reply given.
-    turns = []
-    for trace in matched:
-        if trace is not None:
-            turns += [{"role": "user", "content": _text(trace.input)},
-                      {"role": "assistant", "content": _text(trace.output)}]
-    if not turns:
+    if not turns:  # only a run's case can come without one: the route refuses an empty conversation
         return {**result, "score": None, "reason": "No reply of this run was found for the case."}
     filled = (prompt.prompt.replace("{{turns}}", json.dumps(turns, ensure_ascii=False, separators=(",", ":")))
               .replace("{{language}}", language).replace("{{persona}}", persona))
@@ -319,3 +311,24 @@ async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge:
         reply = await cases._complete(filled, role="system", json_mode=False, max_tokens=512)
     score, reason = _verdict(reply)
     return {**result, "score": score, "reason": cases.mask(reason)}
+
+
+async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge: str) -> dict:
+    """A test run of one judge on one case of a run, as the run replayed it."""
+    item, _, _, matched = await _replayed(client, name, run_name, case_id)
+    body = item.input if item is not None and isinstance(item.input, dict) else {}
+    # The conversation as the run had it: each question as sent and the reply given.
+    turns = []
+    for trace in matched:
+        if trace is not None:
+            turns += [{"role": "user", "content": _text(trace.input)},
+                      {"role": "assistant", "content": _text(trace.output)}]
+    return await _judge(client, judge, turns, str(body.get("language") or ""), str(body.get("persona") or ""))
+
+
+async def judge_conversation(client: Any, name: str, judge: str, turns: list, language: str, persona: str) -> dict:
+    """A test run of one judge on a conversation given to it (typed, or brought in from a chat).
+    Its answers are judged as the bot's replies. The text is masked before the model reads it, as
+    for the labeller."""
+    masked = [{"role": turn["role"], "content": cases.mask(turn["content"])} for turn in turns]
+    return await _judge(client, judge, masked, language, persona)

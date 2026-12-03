@@ -192,3 +192,28 @@ def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(cl
     assert client.post(url, json={"judge": "brevity"}).status_code == 429
     monkeypatch.delenv("LITELLM_API_KEY")
     assert client.post(url, json={"judge": "brevity"}).status_code == 503
+
+
+def test_a_judge_reads_a_conversation_sent_to_it_masked_and_saves_nothing(client, monkeypatch):
+    sent = []
+
+    async def complete(prompt, role="user", json_mode=True, max_tokens=None):
+        sent.append(prompt)
+        return '{"score": "2", "reason": "Gives no amount."}'
+
+    monkeypatch.setattr(cases, "_complete", complete)
+    monkeypatch.setenv("SCENARIO_GEMMA_BASE_URL", "http://llm")
+    monkeypatch.setenv("LITELLM_API_KEY", "x")
+    turns = [{"role": "user", "content": "My number is 9876543210, what is the fee?"},
+             {"role": "assistant", "content": "Ask your society."}]
+    body = {"judge": "brevity", "turns": turns, "language": "en", "persona": "farmer"}
+    got = client.post("/api/evals/judge/", json=body).json()
+    assert got == {"judge": "brevity", "prompt_version": 3, "score": "2", "reason": "Gives no amount."}
+    # The answer typed is judged as the bot's reply; the number never reaches the model.
+    assert '{"role":"assistant","content":"Ask your society."}' in sent[0] and "9876543210" not in sent[0]
+    assert client.post("/api/evals/judge/", json={**body, "turns": turns[:1]}).status_code == 400
+    too_long = [turns[0], {"role": "assistant", "content": "x" * 40_001}]
+    assert client.post("/api/evals/judge/", json={**body, "turns": too_long}).status_code == 400
+    assert client.post("/api/evals/judge/", json={**body, "judge": "politeness"}).status_code == 404
+    monkeypatch.setattr(evals_service, "_SCOPE", {"brevity": {"language": "gu"}})
+    assert client.post("/api/evals/judge/", json=body).json()["score"] == "not_applicable" and len(sent) == 1
