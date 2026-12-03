@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
-from app.auth.jwt_auth import get_chat_user  # noqa: E402
+from app.auth.tester_auth import get_tester  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.routers import test_cases  # noqa: E402
 from app.services import test_cases as cases  # noqa: E402
@@ -60,8 +60,13 @@ def setup(monkeypatch):
     monkeypatch.delenv("SCENARIO_GEMMA_BASE_URL", raising=False)
     app = FastAPI()
     app.include_router(test_cases.router, prefix="/api")
-    app.dependency_overrides[get_chat_user] = lambda: {"phone": "1"}
-    return TestClient(app), langfuse
+    client = TestClient(app)
+    sign_in(client, "suraj")
+    return client, langfuse
+
+
+def sign_in(client, tester):
+    client.app.dependency_overrides[get_tester] = lambda: {"sub": f"kc-{tester}", "id": tester}
 
 
 @pytest.mark.parametrize(
@@ -81,6 +86,10 @@ def test_the_same_case_sent_twice_gets_one_id(setup):
     assert first.status_code == again.status_code == 202
     assert again.json()["id"] == first.json()["id"] and len(langfuse.items) == 1
     assert langfuse.items[first.json()["id"]].input == CASE
+    # A case is put down to the tester signed in, whatever it says.
+    sign_in(client, "yash")
+    other = client.post("/api/test-cases/", json=CASE).json()["id"]
+    assert other != first.json()["id"] and langfuse.items[other].input["submitted_by"] == "yash"
 
 
 def test_the_list_hides_archived_cases_and_masks_numbers(setup):
@@ -105,8 +114,9 @@ def test_any_tester_edits_a_case_and_hidden_numbers_and_codes_stay(setup):
     case_id = client.post("/api/test-cases/", json=case).json()["id"]
     langfuse.items[case_id].metadata["label"] = {"category": "vet"}
     shown = _listed(client)[case_id]
+    sign_in(client, "yash")
     edit = {
-        "by": "yash", "base": shown["updated_at"], "description": "A swollen leg, and who to call.",
+        "base": shown["updated_at"], "description": "A swollen leg, and who to call.",
         "tags": ["vet"], "turns": [
             {"from": 0, "role": "user", "content": shown["input"]["turns"][0]["content"]},  # as listed
             {"from": 1, "role": "assistant", "content": "Call ******3210 now, code [code]."},  # changed
@@ -123,9 +133,8 @@ def test_any_tester_edits_a_case_and_hidden_numbers_and_codes_stay(setup):
     assert (stored.input["source"], stored.input["submitted_by"], stored.input["tags"]) == ("chat", "suraj", ["vet"])
     assert stored.metadata["label"] == {"category": "vet"} and stored.metadata["received_at"]
     assert [(h["action"], h["by"]) for h in stored.metadata["history"]] == [("edited", "yash")]
-    # An edit made on the copy listed before is refused, as are an unknown tester and case.
+    # An edit made on the copy listed before is refused, as is an unknown case.
     assert client.put(f"/api/test-cases/{case_id}/", json=edit).status_code == 409
-    assert client.put(f"/api/test-cases/{case_id}/", json={**edit, "by": "someone"}).status_code == 422
     assert client.put("/api/test-cases/nope/", json=edit).status_code == 404
 
 
@@ -137,7 +146,7 @@ def test_a_mark_that_could_be_two_values_is_refused_where_it_is(setup):
     case_id = client.post("/api/test-cases/", json=case).json()["id"]
     shown = _listed(client)[case_id]
     turns = [{"from": n, **{k: t[k] for k in ("role", "content")}} for n, t in enumerate(shown["input"]["turns"])]
-    edit = {"by": "suraj", "base": shown["updated_at"], "turns": turns}
+    edit = {"base": shown["updated_at"], "turns": turns}
     changed = {**edit, "turns": [{**turns[0], "content": turns[0]["content"] + " Which?"}, turns[1]]}
     refused = client.put(f"/api/test-cases/{case_id}/", json=changed)
     assert refused.status_code == 422 and refused.json()["errors"][0]["loc"] == ["turns", 0, "content"]
@@ -158,13 +167,49 @@ def test_a_mark_that_could_be_two_values_is_refused_where_it_is(setup):
 def test_archive_and_restore_keep_the_case_and_note_who(setup):
     client, langfuse = setup
     case_id = client.post("/api/test-cases/", json=CASE).json()["id"]
-    assert client.post(f"/api/test-cases/{case_id}/archive/", json={}).status_code == 422
-    assert client.post(f"/api/test-cases/{case_id}/archive/", json={"by": "aayush"}).json()["status"] == "archived"
+    sign_in(client, "aayush")
+    assert client.post(f"/api/test-cases/{case_id}/archive/").json()["status"] == "archived"
     assert case_id not in _listed(client)
-    edit = {"by": "suraj", "base": cases.stamp(langfuse.items[case_id]), "description": "Changed while archived"}
+    sign_in(client, "suraj")
+    edit = {"base": cases.stamp(langfuse.items[case_id]), "description": "Changed while archived"}
     assert client.put(f"/api/test-cases/{case_id}/", json=edit).status_code == 409
-    assert client.post(f"/api/test-cases/{case_id}/restore/", json={"by": "suraj"}).json()["status"] == "restored"
+    assert client.post(f"/api/test-cases/{case_id}/restore/").json()["status"] == "restored"
     stored = langfuse.items[case_id]
     assert case_id in _listed(client) and stored.input == CASE and stored.status == "ACTIVE"
     history = [(h["action"], h["by"]) for h in stored.metadata["history"]]
     assert history == [("archived", "aayush"), ("restored", "suraj")]
+
+
+def test_only_an_access_token_from_the_screens_keycloak_client_signs_in(setup, monkeypatch):
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from app.auth import tester_auth
+
+    client, langfuse = setup
+    client.app.dependency_overrides.clear()
+    issuer = "https://keycloak.test/auth/realms/amul"
+    key, other_key = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+    keys = SimpleNamespace(get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key()))
+    monkeypatch.setitem(tester_auth._keys, issuer, keys)
+    good = {"iss": issuer, "sub": "kc-1", "typ": "Bearer", "azp": "amul-test-cases", "given_name": "Yash",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}
+
+    def sent(claims=None, signer=key, token=None):
+        token = token or jwt.encode(claims or good, signer, algorithm="RS256")
+        return client.post("/api/test-cases/", json=CASE, headers={"Authorization": f"Bearer {token}"})
+
+    monkeypatch.setattr(settings, "test_cases_login_issuer", None)
+    assert sent().status_code == 503  # not configured
+    monkeypatch.setattr(settings, "test_cases_login_issuer", issuer + "/")
+    monkeypatch.setattr(settings, "test_cases_login_client_id", "amul-test-cases")
+    stored = sent().json()["id"]
+    assert langfuse.items[stored].input["submitted_by"] == "yash"
+    named = {**good, "given_name": None, "preferred_username": "Vishal.P"}
+    assert langfuse.items[sent(named).json()["id"]].input["submitted_by"] == "vishal.p"
+    refused = [{**good, "azp": "previews-panel"}, {**good, "typ": "ID"}, {**good, "iss": issuer + "x"},
+               {**good, "exp": datetime.now(timezone.utc) - timedelta(minutes=1)}]
+    assert [sent(claims).status_code for claims in refused] == [401] * 4
+    assert sent(signer=other_key).status_code == 401 and sent(token="not-a-token").status_code == 401
+    assert client.post("/api/test-cases/", json=CASE).status_code == 401
+    keys.get_signing_key_from_jwt = lambda token: (_ for _ in ()).throw(jwt.PyJWKClientConnectionError("down"))
+    assert sent().status_code == 503 and len(langfuse.items) == 2

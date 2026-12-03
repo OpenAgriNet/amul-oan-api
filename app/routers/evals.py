@@ -1,10 +1,10 @@
 """Golden-set run results for the dev test-case screen.
 
 Mounted with the test-case route (TEST_CASES_ROUTE_ENABLED, main.py) and behind the same
-login. GET /runs/ lists the runs, GET /runs/{run}/ gives one row per case with each judge's
-latest score and reason, and GET /runs/{run}/cases/{case_id}/ gives that case turn by turn:
-question, reference, the bot's reply, and the tools it ran with their status. Text is masked
-like the case list. Nothing here writes to Langfuse.
+Keycloak sign-in. GET /runs/ lists the runs, GET /runs/{run}/ gives one row per case with each
+judge's latest score and reason, and GET /runs/{run}/cases/{case_id}/ gives that case turn by
+turn: question, reference, the bot's reply, and the tools it ran with their status. Text is
+masked like the case list. Nothing here writes to Langfuse.
 
 GET /judges/ lists the judges, and POST /runs/{run}/cases/{case_id}/judge/ is a test run of one
 of them on one case: it calls the model and returns the verdict without saving it. The screen
@@ -16,14 +16,14 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
-from app.auth.jwt_auth import get_chat_user
+from app.auth.tester_auth import get_tester
 from app.services import evals
 from app.services import test_cases as cases
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/evals", tags=["evals"], dependencies=[Depends(get_chat_user)])
+router = APIRouter(prefix="/evals", tags=["evals"], dependencies=[Depends(get_tester)])
 
 
 def _error(status_code: int, detail: str) -> JSONResponse:
@@ -89,13 +89,13 @@ def _judge_refusal(user: dict) -> Optional[JSONResponse]:
     """503 while the judge model is not configured, 429 past the hourly cap; this counts the call."""
     if not cases.labeller_on():
         return _error(503, "The judge model is not configured on this server")
-    if not evals.judge_allowed(str(user.get("sub") or user.get("phone") or "unknown")):
+    if not evals.judge_allowed(user["sub"]):
         return _error(429, "Too many judge calls this hour. Try again later.")
     return None
 
 
 @router.post("/runs/{run_name}/cases/{case_id}/judge/")
-async def judge_case(run_name: str, case_id: str, request: Request, user: dict = Depends(get_chat_user)):
+async def judge_case(run_name: str, case_id: str, request: Request, user: dict = Depends(get_tester)):
     """Body {judge}. A test run of that judge's latest prompt on the case as the run replayed it:
     {judge, score, reason, prompt_version}. Not saved. 400 without a judge, 503 while the judge
     model is not configured, 429 past the hourly cap."""
@@ -106,7 +106,7 @@ async def judge_case(run_name: str, case_id: str, request: Request, user: dict =
 
 
 @router.post("/judge/")
-async def judge_conversation(request: Request, user: dict = Depends(get_chat_user)):
+async def judge_conversation(request: Request, user: dict = Depends(get_tester)):
     """Body {judge, turns: [{role, content}], language, persona}. A test run of that judge's latest
     prompt on the conversation sent: {judge, score, reason, prompt_version}. Its assistant turns
     are judged as the bot's replies. Not saved. 400 for a body it can't judge, 503 while the judge
