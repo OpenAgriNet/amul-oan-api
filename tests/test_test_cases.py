@@ -1,8 +1,10 @@
 """The dev test case API (/api/test-cases/) with a fake Langfuse client. No network."""
+import asyncio
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -40,22 +42,45 @@ class FakeLangfuse:
     async def get(self, item_id):
         if item_id not in self.items:
             raise NotFound()
-        return self.items[item_id]
+        item = self.items[item_id]
+        await asyncio.sleep(0.01)  # the copy comes back over the network, while other requests run
+        return item
 
-    async def create(self, *, dataset_name, id, input=None, metadata=None, status="ACTIVE", expected_output=None):
+    async def create(self, *, dataset_name, id, input=None, metadata=None, status=None, expected_output=None):
         self.writes += 1
         at = datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(seconds=self.writes)
-        self.items[id] = SimpleNamespace(id=id, input=input, metadata=metadata, status=status, created_at=at,
-                                         updated_at=at, expected_output=expected_output)
+        old = self.items.get(id, SimpleNamespace(input=None, metadata=None, status="ACTIVE", expected_output=None))
+        # Like Langfuse, a field that isn't sent keeps what the item had.
+        sent = {"input": input, "metadata": metadata, "status": status, "expected_output": expected_output}
+        kept = {key: getattr(old, key) if value is None else value for key, value in sent.items()}
+        self.items[id] = SimpleNamespace(id=id, created_at=at, updated_at=at, **kept)
 
     async def list(self, *, dataset_name, version, page, limit):
         return SimpleNamespace(data=list(self.items.values()), meta=SimpleNamespace(total_pages=1))
+
+
+class FakeRedis:
+    """SET NX and the compare-and-delete script, as the write lock uses them."""
+
+    def __init__(self):
+        self.keys = {}
+
+    async def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.keys:
+            return None
+        self.keys[key] = value
+        return True
+
+    async def eval(self, script, numkeys, key, token):
+        return int(self.keys.get(key) == token and self.keys.pop(key) is not None)
 
 
 @pytest.fixture
 def setup(monkeypatch):
     langfuse = FakeLangfuse()
     monkeypatch.setattr(cases, "get_langfuse_client", lambda: langfuse)
+    redis = FakeRedis()
+    monkeypatch.setattr(cases, "_redis", lambda: redis)
     monkeypatch.setattr(settings, "test_cases_raw_dataset", "cases")
     monkeypatch.delenv("SCENARIO_GEMMA_BASE_URL", raising=False)
     app = FastAPI()
@@ -213,3 +238,40 @@ def test_only_an_access_token_from_the_screens_keycloak_client_signs_in(setup, m
     assert client.post("/api/test-cases/", json=CASE).status_code == 401
     keys.get_signing_key_from_jwt = lambda token: (_ for _ in ()).throw(jwt.PyJWKClientConnectionError("down"))
     assert sent().status_code == 503 and len(langfuse.items) == 2
+
+
+def test_two_edits_from_the_same_copy_save_one_and_refuse_the_other(setup):
+    client, langfuse = setup
+    case_id = client.post("/api/test-cases/", json=CASE).json()["id"]
+    base = _listed(client)[case_id]["updated_at"]
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as c:
+            return await asyncio.gather(*(c.put(f"/api/test-cases/{case_id}/", json={
+                "base": base, "description": f"Changed by {by}"}) for by in ("yash", "suraj")))
+
+    assert sorted(r.status_code for r in asyncio.run(both())) == [200, 409]
+    assert len(langfuse.items[case_id].metadata["history"]) == 1
+
+
+def test_a_chat_answer_changed_keeps_what_the_bot_said_and_a_late_label_keeps_the_edit(setup, monkeypatch):
+    client, langfuse = setup
+    case = {**CASE, "turns": [*CASE["turns"], {"role": "assistant", "content": "Ask your society.", "trace_id": "t1"}]}
+    case_id = client.post("/api/test-cases/", json=case).json()["id"]
+    turns = [{"from": 0, "role": "user", "content": _listed(client)[case_id]["input"]["turns"][0]["content"]},
+             {"from": 1, "role": "assistant", "content": "Rs 100 for a visit."}]
+    edit = {"base": _listed(client)[case_id]["updated_at"], "turns": turns}
+    assert client.put(f"/api/test-cases/{case_id}/", json=edit).status_code == 200
+    assert langfuse.items[case_id].input["turns"][1] == {"role": "assistant", "content": "Rs 100 for a visit.",
+                                                        "original_content": "Ask your society.", "trace_id": "t1"}
+
+    # The label the model gives after the edit joins the case as it is now.
+    async def complete(prompt, **_):
+        return '{"category": "veterinary_advisory", "answer_type": "answer"}'
+
+    monkeypatch.setattr(cases, "_complete", complete)
+    asyncio.run(cases.label_case(langfuse, "cases", case_id, case, {"received_at": "then"}))
+    stored = langfuse.items[case_id]
+    assert stored.metadata["label"]["category"] == "veterinary_advisory"
+    assert [h["action"] for h in stored.metadata["history"]] == ["edited"]
+    assert stored.input["turns"][1]["content"] == "Rs 100 for a visit."
