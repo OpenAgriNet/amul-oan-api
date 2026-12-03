@@ -2,8 +2,8 @@
 
 Testers sign in to the Keycloak realm at TEST_CASES_LOGIN_ISSUER through its public client
 TEST_CASES_LOGIN_CLIENT_ID and send the access token. get_tester checks it with the realm's
-keys and gives {sub, id}: id is the first name, or else the username, in lower case, as the
-cases already name their testers ("suraj"). Unset: 503.
+keys and gives {sub, id}: id is the username, which is unique in the realm (two testers can
+share a first name) and is what the cases already name their testers by ("suraj"). Unset: 503.
 """
 import asyncio
 from typing import Optional
@@ -52,7 +52,7 @@ async def get_tester(token: Optional[str] = Depends(_scheme)) -> dict:
         logger.warning("tester token refused error=%s", type(exc).__name__)
         raise refused
     # An access token this screen asked for: not an ID token, nor one of another client.
-    name = str(claims.get("given_name") or claims.get("preferred_username") or "").strip()
-    if claims.get("typ") != "Bearer" or claims.get("azp") != config["client_id"] or not name:
+    username = str(claims.get("preferred_username") or "").strip()
+    if claims.get("typ") != "Bearer" or claims.get("azp") != config["client_id"] or not username:
         raise refused
-    return {"sub": claims["sub"], "id": name.lower()}
+    return {"sub": claims["sub"], "id": username.lower()}

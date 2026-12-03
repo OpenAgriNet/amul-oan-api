@@ -217,7 +217,7 @@ def test_only_an_access_token_from_the_screens_keycloak_client_signs_in(setup, m
     keys = SimpleNamespace(get_signing_key_from_jwt=lambda token: SimpleNamespace(key=key.public_key()))
     monkeypatch.setitem(tester_auth._keys, issuer, keys)
     good = {"iss": issuer, "sub": "kc-1", "typ": "Bearer", "azp": "amul-test-cases", "given_name": "Yash",
-            "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}
+            "preferred_username": "yash", "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}
 
     def sent(claims=None, signer=key, token=None):
         token = token or jwt.encode(claims or good, signer, algorithm="RS256")
@@ -229,11 +229,12 @@ def test_only_an_access_token_from_the_screens_keycloak_client_signs_in(setup, m
     monkeypatch.setattr(settings, "test_cases_login_client_id", "amul-test-cases")
     stored = sent().json()["id"]
     assert langfuse.items[stored].input["submitted_by"] == "yash"
-    named = {**good, "given_name": None, "preferred_username": "Vishal.P"}
-    assert langfuse.items[sent(named).json()["id"]].input["submitted_by"] == "vishal.p"
+    # Another Yash has an account of their own: the same case from them is theirs, not a repeat.
+    other = sent({**good, "sub": "kc-2", "preferred_username": "Yash.G"}).json()["id"]
+    assert other != stored and langfuse.items[other].input["submitted_by"] == "yash.g"
     refused = [{**good, "azp": "previews-panel"}, {**good, "typ": "ID"}, {**good, "iss": issuer + "x"},
-               {**good, "exp": datetime.now(timezone.utc) - timedelta(minutes=1)}]
-    assert [sent(claims).status_code for claims in refused] == [401] * 4
+               {**good, "exp": datetime.now(timezone.utc) - timedelta(minutes=1)}, {**good, "preferred_username": None}]
+    assert [sent(claims).status_code for claims in refused] == [401] * 5
     assert sent(signer=other_key).status_code == 401 and sent(token="not-a-token").status_code == 401
     assert client.post("/api/test-cases/", json=CASE).status_code == 401
     keys.get_signing_key_from_jwt = lambda token: (_ for _ in ()).throw(jwt.PyJWKClientConnectionError("down"))
