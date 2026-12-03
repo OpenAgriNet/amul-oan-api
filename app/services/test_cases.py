@@ -13,6 +13,8 @@ Testers, case types, tags and answer types are in assets/test_case_options.json.
 are the bot's features: a tester picks any as hints, and the category is the one feature
 the labeller files the case under.
 """
+import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -89,6 +91,33 @@ def case_id(body: dict) -> str:
     canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return str(uuid.uuid5(_ID_NAMESPACE, f"{(settings.test_cases_raw_dataset or '').strip()}:{digest}"))
+
+
+def _redis() -> Any:
+    from app.core.cache import redis_client
+    return redis_client
+
+
+@contextlib.asynccontextmanager
+async def writing(item_id: str):
+    """One write at a time to a stored case, across the app's workers (dev runs two). An edit,
+    archive or restore, and the labeller's label, each read the case, check it and write it back
+    whole, so two at once would lose one. The lock is a Redis key that lapses after 30 s, so a
+    crash can't keep it; TimeoutError when the case stays busy for 10 s."""
+    from app.core.cache import build_cache_key
+    client, key, token = _redis(), build_cache_key(item_id, "test_case_write"), uuid.uuid4().hex
+    for _ in range(100):
+        if await client.set(key, token, ex=30, nx=True):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise TimeoutError(f"test case {item_id} stayed busy")
+    try:
+        yield
+    finally:
+        # Only this holder's key: one that lapsed and was taken since stays with its new holder.
+        await client.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end "
+                          "return 0", 1, key, token)
 
 
 async def get_item(client: Any, item_id: str) -> Any:
@@ -247,7 +276,13 @@ def edited_input(stored: dict, edit: dict) -> dict:
             source = old[at] if isinstance(at, int) and 0 <= at < len(old) and isinstance(old[at], dict) else {}
             source = source if source.get("role") == turn["role"] else {}
             content = text(turn["content"], source.get("content"), "turns", n, "content")
-            turns.append({**source, "role": turn["role"], "content": content})
+            kept = {**source, "role": turn["role"], "content": content}
+            # A chat turn changed for the first time keeps what it said, as one changed before
+            # the case was sent does.
+            if (stored.get("source") == "chat" and source and "original_content" not in source
+                    and content != source.get("content")):
+                kept["original_content"] = source.get("content")
+            turns.append(kept)
         case["turns"] = turns
     return case
 
@@ -354,8 +389,14 @@ async def label_case(client: Any, name: str, item_id: str, body: dict, metadata:
             logger.warning("test_case_label failed id=%s reason=bad_reply", item_id)
             return
         label.update(model=_model(), labelled_at=datetime.now(timezone.utc).isoformat())
-        # Only metadata is sent, so Langfuse keeps the input, status and expected output.
-        await save_case(client, name, item_id, metadata={**metadata, "label": label})
+        async with writing(item_id):
+            # The case may have been edited or archived while the model ran: the label joins its
+            # metadata as stored now. Only metadata is sent, so Langfuse keeps the rest.
+            item = await get_item(client, item_id)
+            if item is None:
+                return
+            stored = item.metadata if isinstance(item.metadata, dict) else metadata
+            await save_case(client, name, item_id, metadata={**stored, "label": label})
         logger.info(
             "test_case_label saved id=%s category=%s answer_type=%s", item_id, label["category"], label["answer_type"]
         )

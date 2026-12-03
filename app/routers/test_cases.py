@@ -150,22 +150,24 @@ async def edit_test_case(case_id: str, request: Request):
     if store is None:
         return _error(503, "Test case store is not configured")
     try:
-        item = await cases.get_item(store[0], case_id)
-        if item is None:
-            return _error(404, "No such test case")
-        if item.status == "ARCHIVED":
-            return _error(409, "This test case is archived. Restore it first.")
-        if body["base"] != cases.stamp(item):
-            return _error(409, "Someone changed this test case since you opened it. Reload the dataset and edit again.")
-        try:
-            edited = cases.edited_input(item.input if isinstance(item.input, dict) else {}, body)
-        except cases.HiddenValue as exc:
-            mark, where = exc.args
-            place = f"Turn {where[1] + 1}" if where[0] == "turns" else f"The {where[0].replace('_', ' ')}"
-            return _error(422, f"{place} has {mark}, which stands for two different values in this test case. "
-                               "Write the number or code out in full.", list(where))
-        history = cases.with_history(item.metadata, "edited", body["by"])
-        await cases.rewrite(*store, item, input=edited, metadata=history)
+        async with cases.writing(case_id):  # the copy checked against base is the one written over
+            item = await cases.get_item(store[0], case_id)
+            if item is None:
+                return _error(404, "No such test case")
+            if item.status == "ARCHIVED":
+                return _error(409, "This test case is archived. Restore it first.")
+            if body["base"] != cases.stamp(item):
+                return _error(409, "Someone changed this test case since you opened it. "
+                                   "Reload the dataset and edit again.")
+            try:
+                edited = cases.edited_input(item.input if isinstance(item.input, dict) else {}, body)
+            except cases.HiddenValue as exc:
+                mark, where = exc.args
+                place = f"Turn {where[1] + 1}" if where[0] == "turns" else f"The {where[0].replace('_', ' ')}"
+                return _error(422, f"{place} has {mark}, which stands for two different values in this test case. "
+                                   "Write the number or code out in full.", list(where))
+            history = cases.with_history(item.metadata, "edited", body["by"])
+            await cases.rewrite(*store, item, input=edited, metadata=history)
     except Exception as exc:
         logger.error("edit_test_case store_failed id=%s error=%s", case_id, type(exc).__name__)
         return _error(503, "Test case store is unavailable")
@@ -183,12 +185,13 @@ async def _set_status(case_id: str, request: Request, status: str, action: str):
     if store is None:
         return _error(503, "Test case store is not configured")
     try:
-        item = await cases.get_item(store[0], case_id)
-        if item is None:
-            return _error(404, "No such test case")
-        if item.status != status:
-            history = cases.with_history(item.metadata, action, body["by"])
-            await cases.rewrite(*store, item, status=status, metadata=history)
+        async with cases.writing(case_id):
+            item = await cases.get_item(store[0], case_id)
+            if item is None:
+                return _error(404, "No such test case")
+            if item.status != status:
+                history = cases.with_history(item.metadata, action, body["by"])
+                await cases.rewrite(*store, item, status=status, metadata=history)
     except Exception as exc:
         logger.error("%s_test_case store_failed id=%s error=%s", action, case_id, type(exc).__name__)
         return _error(503, "Test case store is unavailable")
