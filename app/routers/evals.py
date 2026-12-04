@@ -31,7 +31,8 @@ def _error(status_code: int, detail: str) -> JSONResponse:
 
 
 async def _read(read, *args, failed: str = "Run results are unavailable") -> JSONResponse:
-    """503 with no store or when Langfuse (or the judge) fails, 404 for an unknown run, case or judge."""
+    """503 with no store or when Langfuse (or the judge) fails, 404 for an unknown run, case or judge,
+    409 for a case edited since its run that Langfuse has no copy of from then."""
     store = cases.store()
     if store is None:
         return _error(503, "Test case store is not configured")
@@ -39,6 +40,8 @@ async def _read(read, *args, failed: str = "Run results are unavailable") -> JSO
         return JSONResponse(await read(*store, *args))
     except evals.NotFound:
         return _error(404, "Run, case or judge not found")
+    except evals.NoCopyFromRun:
+        return _error(409, "This case was edited after the run, and Langfuse has no copy of it from then.")
     except Exception as exc:
         logger.error("evals read_failed what=%s error=%s", read.__name__, type(exc).__name__)
         return _error(503, failed)
