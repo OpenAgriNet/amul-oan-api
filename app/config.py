@@ -218,6 +218,9 @@ class Settings(BaseSettings):
     app_name: str = "Amul AI API"
     environment: str = os.getenv("ENVIRONMENT", "production")
     debug: bool = False
+    # Development UI pilot; account/milk data always comes from authenticated APIs.
+    chat_agui_preview_enabled: bool = False
+    chat_agui_enabled: bool = False
     base_dir: Path = Path(__file__).resolve().parent.parent
     secret_key: str = os.getenv("SECRET_KEY", "your-secret-key-change-in-production")
     timezone: str = "Asia/Kolkata"
@@ -381,6 +384,9 @@ class Settings(BaseSettings):
     nudge_api_url: str = os.getenv("NUDGE_API_URL", "https://vistaar.getraya.app/api/nudge-user")
     nudge_timeout_seconds: float = float(os.getenv("NUDGE_TIMEOUT_SECONDS", "3.0"))
     enable_voice_nudges: bool = _get_bool_env("ENABLE_VOICE_NUDGES", default=True)
+    # A voice moderation refusal as irrelevant is asked again on the English
+    # pretranslation, and that verdict stands (#567).
+    voice_moderation_english_recheck: bool = _get_bool_env("VOICE_MODERATION_ENGLISH_RECHECK", default=False)
     # Voice's pre-turn classifiers (app/voice/classifiers.py) — also inert on the
     # chat path. Same names and defaults as voice-oan-api.
     stt_signal_retry_ceiling: int = int(os.getenv("STT_SIGNAL_RETRY_CEILING", "3"))
@@ -722,6 +728,16 @@ class Settings(BaseSettings):
     test_cases_route_enabled: bool = _get_bool_env("TEST_CASES_ROUTE_ENABLED", default=False)
     # The Langfuse dataset that keeps the cases. Unset, or no Langfuse: 503.
     test_cases_raw_dataset: Optional[str] = os.getenv("TEST_CASES_RAW_DATASET")
+    # Testers sign in to this Keycloak realm (its issuer URL) through this public client
+    # (app/auth/tester_auth.py). Unset: the test-case and run results routes answer 503.
+    test_cases_login_issuer: Optional[str] = os.getenv("TEST_CASES_LOGIN_ISSUER")
+    test_cases_login_client_id: Optional[str] = os.getenv("TEST_CASES_LOGIN_CLIENT_ID")
+
+    # ── Debug view (/api/debug/, the dev UI's per-message Debug panel) ────────
+    # On only with ENVIRONMENT=development as well (dev and previews, never prod):
+    # each chat turn's steps are kept in Redis for a day, readable by the user who
+    # asked alone (app/debug_view.py). The UI's debug_view flag follows it.
+    debug_view_enabled: bool = _get_bool_env("DEBUG_VIEW_ENABLED", default=False)
 
     # ── Onex-Aura / OneXtel SMS gateway (DLT-approved KDCC micro-loan template) ─
     # When false, SMS is a dry-run: nothing is sent, the code is still issued and
