@@ -63,8 +63,9 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
     """Accept a partner heat-alert webhook payload.
 
     Validates the partner contract, persists to the webhook Postgres database,
-    queues one WhatsApp message for a newly inserted alert, and returns a 202
-    acknowledgement.
+    looks up the farmer's mobile by the Pashu Aadhaar, queues one WhatsApp
+    message to it for a newly inserted alert, and returns a 202 acknowledgement.
+    The partner's ``farmer_contact`` is stored but never messaged.
     """
     if not webhook_db_configured():
         raise HTTPException(
@@ -73,7 +74,6 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
         )
 
     whatsapp_values = {
-        "farmer_contact": payload.farmer_contact.strip(),
         "Pashuaadhar No": (payload.pashuaadhar_no or "").strip(),
         "tag no": (payload.tag_no or "").strip(),
         "booking_url": (payload.booking_url or "").strip(),
@@ -191,11 +191,23 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
         ) from exc
 
     # The alert is stored and its call scheduled before WhatsApp is tried, so a
-    # WhatsApp outage never costs the farmer the call.
-    if inserted_row is not None:
+    # WhatsApp outage never costs the farmer the call. No looked-up mobile, no WhatsApp;
+    # HEAT_ALERT_CALL_ONLY_NUMBERS, when set, holds for the WhatsApp as for the call.
+    mobile = (
+        await heat_alert_call.store_farmer_mobile(record_id, payload.pashuaadhar_no)
+        if inserted_row is not None
+        else None
+    )
+    if mobile and not heat_alert_call.allowed(mobile):
+        logger.info(
+            "Heat alert WhatsApp not sent id=%s alert_id=%s reason=not_in_only_numbers",
+            record_id,
+            payload.alert_id,
+        )
+    elif mobile:
         try:
             message_uuid = await send_heat_alert_to_farmer(
-                mobile=whatsapp_values["farmer_contact"],
+                mobile=mobile,
                 animal_no=whatsapp_values["Pashuaadhar No"],
                 tag_no=whatsapp_values["tag no"],
                 booking_link=whatsapp_values["booking_url"],
@@ -216,6 +228,12 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
                 # Type only: the cause's text can carry the URL or headers.
                 type(exc.__cause__).__name__ if exc.__cause__ else None,
             )
+    elif inserted_row is not None:
+        logger.warning(
+            "Heat alert WhatsApp not sent, no farmer mobile id=%s alert_id=%s",
+            record_id,
+            payload.alert_id,
+        )
 
     record_id = UUID(str(record_id))
     # farmer_contact is a phone number, so it stays out of the log.

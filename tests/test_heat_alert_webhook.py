@@ -4,7 +4,7 @@ or send them one twice.
 The real ``get_webhook_session`` runs against a fake DB that keeps Postgres's
 transaction semantics (uncommitted rows vanish on rollback or close) and keys
 ``ON CONFLICT`` on the columns the statement names. The WhatsApp API is a fake
-``httpx.AsyncClient``. No Postgres or network.
+``httpx.AsyncClient`` and the mobile lookup a dict by Pashu Aadhaar. No Postgres or network.
 """
 import asyncio
 import os
@@ -22,7 +22,7 @@ os.environ.setdefault("OPENAI_API_KEY", "test-key")
 from app.config import settings
 from app.core import webhook_db
 from app.routers import webhooks
-from app.services import whatsapp_heat_alert
+from app.services import heat_alert_call, whatsapp_heat_alert
 from app.tasks import webhook_cleanup_worker as cleanup
 from main import app
 
@@ -38,7 +38,8 @@ PAYLOAD = {
     "AI Window start_time": "2026-10-17T09:40:39.000Z",
     "AI Window end_time": "2026-10-17T21:40:39.000Z",
     "timestamp": "2026-10-17T09:40:39.000Z",
-    "farmer_contact": "9000000001",
+    # The partner's number: stored, never messaged or rung.
+    "farmer_contact": "9000000009",
     "booking_url": "https://booking.example.test/heat/abc",
 }
 
@@ -47,6 +48,7 @@ class _FakeDB:
     def __init__(self):
         self.rows = {}
         self.deletes = []
+        self.updates = []
 
     def session(self):
         return _FakeSession(self)
@@ -71,6 +73,9 @@ class _FakeSession:
         if sql.startswith("SELECT"):
             wanted = (params["alert_id_1"], params["farmer_contact_1"])
             return _Result(next((row for key, row in self.db.rows.items() if key == wanted), None))
+        if sql.startswith("UPDATE"):
+            self.db.updates.append(params)
+            return _Result(None)
         self.db.deletes.append(compiled)
         return _Result(None, rowcount=0)
 
@@ -116,9 +121,17 @@ class _FakeWhatsApp:
         return httpx.Response(status, json=body, request=httpx.Request("POST", url))
 
 
+MOBILES = {"PA-1": "9000000001", "PA-2": "9000000002"}
+
+
 @pytest.fixture
 def wired(monkeypatch):
     db, whatsapp = _FakeDB(), _FakeWhatsApp()
+
+    async def lookup(pashuaadhar_no):
+        return MOBILES.get(pashuaadhar_no)
+
+    monkeypatch.setattr(heat_alert_call, "farmer_mobile", lookup)
     monkeypatch.setattr(settings, "webhook_shared_token", TOKEN)
     monkeypatch.setattr(settings, "webhook_db_url", "postgresql+asyncpg://fake/db")
     monkeypatch.setattr(settings, "sarlaben_whatsapp_api_key", "test-api-key")
@@ -144,11 +157,53 @@ def test_a_partner_retry_is_accepted_without_a_second_whatsapp(wired):
         "bookingLink": "https://booking.example.test/heat/abc",
     }
 
-    # The idempotency key is the (alert, farmer) pair: another farmer on the same alert is sent.
-    other_farmer = client.post("/api/webhooks/alerts", json={**PAYLOAD, "farmer_contact": "9000000002"}, headers=AUTH)
-    assert other_farmer.status_code == 202
+    # The idempotency key is the (alert, farmer) pair: another row on the same alert is sent,
+    # to the mobile its animal is registered to.
+    other = client.post(
+        "/api/webhooks/alerts", json={**PAYLOAD, "farmer_contact": "9000000008", "Pashuaadhar No": "PA-2"}, headers=AUTH
+    )
+    assert other.status_code == 202
     assert [p["json"]["mobile"] for p in whatsapp.posts] == ["9000000001", "9000000002"]
     assert len(db.rows) == 2
+
+
+def test_whatsapp_goes_to_the_looked_up_mobile_and_nowhere_without_one(wired, monkeypatch):
+    """The partner's farmer_contact is never messaged: no registered mobile, no WhatsApp."""
+    client, db, whatsapp = wired
+    scheduled = []
+    monkeypatch.setattr(webhooks.heat_alert_call, "enabled", lambda: True)
+    monkeypatch.setattr(webhooks.heat_alert_call, "schedule", lambda rid, due: scheduled.append(rid))
+
+    found = client.post("/api/webhooks/alerts", json=PAYLOAD, headers=AUTH)
+    assert found.status_code == 202
+    assert [p["json"]["mobile"] for p in whatsapp.posts] == ["9000000001"]
+    assert db.updates == [{"farmer_mobile": "9000000001", "id_1": uuid.UUID(found.json()["id"])}]
+
+    unknown = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "113", "Pashuaadhar No": "PA-9"}, headers=AUTH)
+
+    async def down(pashuaadhar_no):
+        raise heat_alert_call.MobileLookupFailed("ReadTimeout")
+
+    monkeypatch.setattr(heat_alert_call, "farmer_mobile", down)
+    failed = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "114"}, headers=AUTH)
+
+    # Both are stored and their calls scheduled (the call asks again); neither is messaged.
+    assert unknown.status_code == failed.status_code == 202
+    assert len(db.rows) == 3 and len(scheduled) == 3
+    assert len(whatsapp.posts) == 1 and len(db.updates) == 1
+
+    # In a test phase (HEAT_ALERT_CALL_ONLY_NUMBERS set) an unlisted registered farmer gets no WhatsApp either.
+    monkeypatch.setattr(heat_alert_call, "farmer_mobile", lambda pa: _found(MOBILES.get(pa)))
+    monkeypatch.setattr(settings, "heat_alert_call_only_numbers", "9000000009")
+    unlisted = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "115"}, headers=AUTH)
+    assert unlisted.status_code == 202 and len(whatsapp.posts) == 1
+    monkeypatch.setattr(settings, "heat_alert_call_only_numbers", "9000000001")
+    listed = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "116"}, headers=AUTH)
+    assert listed.status_code == 202 and [p["json"]["mobile"] for p in whatsapp.posts] == ["9000000001"] * 2
+
+
+async def _found(mobile):
+    return mobile
 
 
 def test_auth_fails_closed(wired, monkeypatch):

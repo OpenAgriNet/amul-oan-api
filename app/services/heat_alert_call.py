@@ -7,6 +7,11 @@ dial, inside the same statement that checks the alert is still worth a call,
 so neither a retry nor a second replica recovering the same row can ring twice.
 ``call_error`` says why a claimed row was not rung, or how the dial failed.
 
+The farmer is reached only on the mobile Amul Pashudhan registers for the
+alert's animal (``GetFarmerMobileByTagNo`` with the Pashu Aadhaar), kept in
+``farmer_mobile``; the partner's ``farmer_contact`` is never rung or messaged.
+No mobile, no call.
+
 When the farmer answers, Raya sends the voice turn with ``session_id`` equal to
 the call UUID it returned to us and ``call_type=outbound`` (seen 2026-10-26);
 ``context_for_call`` matches that to the call we placed, so the voice agent
@@ -22,7 +27,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import or_, select, update
 
 from agents.tools.beckn.amul import (
     AuthenticatedFarmerAccount,
@@ -46,15 +51,19 @@ logger = get_logger(__name__)
 
 SCRIPT_PROMPT = "heat_alert_call_script_gu"
 _ATTEMPTS = 3
-# Raya refuses calls past its rate / concurrency limit. A refused call is tried again a few minutes
-# later (spread, so the batch held to 06:00 does not retry in lockstep) while its AI window is open.
-_RATE_LIMIT_RETRY_SECONDS = 120
-_RATE_LIMIT_RETRIES = 30
+# Raya refuses calls past its rate / concurrency limit, and the mobile lookup can time out. Either
+# way the call is tried again a few minutes later (spread, so the batch held to 06:00 does not retry
+# in lockstep) while its AI window is open.
+_RETRY_SECONDS = 120
+_RETRIES = 30
 # A farmer answers within minutes of the dial; the row itself lives 24 h.
 _ANSWER_WINDOW = timedelta(hours=3)
 _SESSION_TTL = 4 * 60 * 60
 # The lookup runs on the farmer's first reply: past this the agent asks instead.
 _PROFILE_TIMEOUT_S = 3
+_MOBILE_TIMEOUT_S = 5
+# The provider's load balancer pins the session to one app server.
+_PASHUDHAN_COOKIE = "SERVERID=APPSRV01"
 
 # Identifiers are read out character by character, digits as Gujarati words
 # ("S123" -> "એસ એક બે ત્રણ", never "એકસો ત્રેવીસ"); the TTS would otherwise guess.
@@ -96,16 +105,115 @@ def agent_args(event: HeatAlertWebhookEvent, species: str = "") -> dict[str, str
     }
 
 
-def schedule(event_id: uuid.UUID, due_at: datetime, rate_limit_retries: int = 0) -> None:
-    outbound_call.schedule(
-        due_at, lambda: call_farmer(event_id, rate_limit_retries), name=f"heat-alert-call:{event_id}"
+class MobileLookupFailed(Exception):
+    """The mobile lookup gave no answer (timeout, network, 5xx, auth): worth asking again later."""
+
+
+async def farmer_mobile(pashuaadhar_no: str | None) -> str | None:
+    """The 10-digit mobile Amul Pashudhan registers for the animal's farmer; None when it has none.
+
+    Raises MobileLookupFailed when the provider could not answer.
+    """
+    tag = (pashuaadhar_no or "").strip()
+    if not tag:
+        return None
+    token = str(get_config_value("PASHUGPT_TOKEN") or "").strip()
+    if not token:
+        raise MobileLookupFailed("no_token")
+    try:
+        async with httpx.AsyncClient(timeout=_MOBILE_TIMEOUT_S) as client:
+            response = await client.get(
+                f"{settings.amulpashudhan_base_url}/GetFarmerMobileByTagNo",
+                params={"tagNo": tag},
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                    "Cookie": _PASHUDHAN_COOKIE,
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise MobileLookupFailed(type(exc).__name__) from None
+    status = response.status_code
+    if status >= 500 or status in (401, 403, 408, 429):
+        raise MobileLookupFailed(f"http_{status}")
+    if status != 200:
+        return None
+    try:
+        data = response.json()
+    except ValueError:
+        raise MobileLookupFailed("invalid_json") from None
+    if not isinstance(data, dict):
+        return None
+    return normalize_phone_to_mobile(str(data.get("farmerMobileNo") or ""))
+
+
+async def store_farmer_mobile(event_id: uuid.UUID, pashuaadhar_no: str | None) -> str | None:
+    """Look the farmer's mobile up for a new alert and keep it on the row; None (logged) when there is none.
+
+    The call looks it up again at dial time when this found nothing.
+    """
+    try:
+        mobile = await farmer_mobile(pashuaadhar_no)
+        if mobile:
+            await _record(event_id, farmer_mobile=mobile)
+            return mobile
+        reason = "mobile_not_found"
+    except MobileLookupFailed as exc:
+        reason = f"mobile_lookup_failed:{exc}"
+    except Exception as exc:  # the alert is stored and its call scheduled; the call looks again
+        reason = f"mobile_store_failed:{type(exc).__name__}"
+    logger.warning(
+        "Heat-alert farmer mobile unknown at ingest id=%s reason=%s", event_id, reason,
+        extra={"event": "heat_alert_mobile_unknown", "step": "heat_alert_webhook",
+               "error_type": reason[:64], "outcome": "degraded"},
     )
+    return None
 
 
-async def call_farmer(event_id: uuid.UUID, rate_limit_retries: int = 0) -> None:
+def schedule(event_id: uuid.UUID, due_at: datetime, retries: int = 0) -> None:
+    outbound_call.schedule(due_at, lambda: call_farmer(event_id, retries), name=f"heat-alert-call:{event_id}")
+
+
+def _retry_later(event_id: uuid.UUID, retries: int) -> None:
+    delay = _RETRY_SECONDS * (1 + random.random())
+    schedule(event_id, datetime.now(timezone.utc) + timedelta(seconds=delay), retries)
+
+
+async def call_farmer(event_id: uuid.UUID, retries: int = 0) -> None:
     event = await _claim(event_id)
     if event is None:
         return  # already called, booked another way, or the AI window has closed
+    if not event.farmer_mobile:
+        try:
+            mobile = await farmer_mobile(event.pashuaadhar_no)
+            if mobile:
+                await _record(event_id, farmer_mobile=mobile)
+        except Exception as exc:
+            cause = str(exc) if isinstance(exc, MobileLookupFailed) else type(exc).__name__
+            # The claim stops at the AI window's end, so a lookup outage is retried until then,
+            # without using up the dial's rate-limit retries; with no window end, the cap holds.
+            windowed = getattr(event, "ai_window_end_at", None) is not None
+            retry = windowed or retries < _RETRIES
+            logger.log(
+                logging.WARNING if retry else logging.ERROR,
+                "Heat-alert call not placed id=%s reason=mobile_lookup_failed cause=%s retry=%s", event_id, cause, retry,
+                extra={"event": "heat_alert_call_not_placed", "step": "heat_alert_call",
+                       "error_type": "mobile_lookup_failed", "outcome": "degraded" if retry else "error"},
+            )
+            # Released like a refused dial: a retry, or a restart's recover(), asks again.
+            await _record(event_id, called=False, call_error="mobile_lookup_failed")
+            if retry:
+                _retry_later(event_id, retries if windowed else retries + 1)
+            return
+        if not mobile:
+            logger.warning(
+                "Heat-alert call not placed id=%s reason=mobile_not_found", event_id,
+                extra={"event": "heat_alert_call_not_placed", "step": "heat_alert_call",
+                       "error_type": "mobile_not_found", "outcome": "error"},
+            )
+            await _record(event_id, call_error="mobile_not_found")
+            return
+        event.farmer_mobile = mobile
     skip = await _reason_not_to_call(event)
     if skip:
         logger.info("Heat-alert call skipped id=%s reason=%s", event_id, skip)
@@ -119,7 +227,7 @@ async def call_farmer(event_id: uuid.UUID, rate_limit_retries: int = 0) -> None:
     try:
         call_uuid = await _dial(event, species)
     except outbound_call.OutboundCallError as exc:
-        retry = str(exc) == "rate_limited" and rate_limit_retries < _RATE_LIMIT_RETRIES
+        retry = str(exc) == "rate_limited" and retries < _RETRIES
         # A retry still to come is degraded; otherwise the farmer gets no call.
         logger.log(
             logging.WARNING if retry else logging.ERROR,
@@ -130,16 +238,14 @@ async def call_farmer(event_id: uuid.UUID, rate_limit_retries: int = 0) -> None:
         # A definite refusal releases the claim; an ambiguous one keeps it, the call may exist.
         await _record(event_id, called=exc.ambiguous, call_error=str(exc)[:64])
         if retry:
-            delay = _RATE_LIMIT_RETRY_SECONDS * (1 + random.random())
-            schedule(event_id, datetime.now(timezone.utc) + timedelta(seconds=delay), rate_limit_retries + 1)
+            _retry_later(event_id, retries + 1)
         return
     logger.info("Heat-alert call placed id=%s call_uuid=%s", event_id, call_uuid)
     await _record(event_id, outbound_call_uuid=call_uuid)
 
 
 async def _reason_not_to_call(event: HeatAlertWebhookEvent) -> str | None:
-    only = _only_numbers()
-    if only and outbound_call.mobile_number(event.farmer_contact) not in only:
+    if not allowed(event.farmer_mobile):
         return "not_in_only_numbers"
     if await _has_pending_ticket(event):
         return "pending_ticket"
@@ -147,8 +253,14 @@ async def _reason_not_to_call(event: HeatAlertWebhookEvent) -> str | None:
 
 
 def _only_numbers() -> set[str]:
-    """HEAT_ALERT_CALL_ONLY_NUMBERS, for a test phase: when set, no one else is rung."""
+    """HEAT_ALERT_CALL_ONLY_NUMBERS, for a test phase: when set, no one else is rung or messaged."""
     return {n.strip() for n in settings.heat_alert_call_only_numbers.split(",") if n.strip()}
+
+
+def allowed(mobile: str | None) -> bool:
+    """The looked-up mobile may be rung or messaged (HEAT_ALERT_CALL_ONLY_NUMBERS unset, or lists it)."""
+    only = _only_numbers()
+    return not only or outbound_call.mobile_number(mobile) in only
 
 
 async def _has_pending_ticket(event: HeatAlertWebhookEvent) -> bool:
@@ -184,13 +296,16 @@ async def _has_pending_ticket(event: HeatAlertWebhookEvent) -> bool:
 
 
 async def _account(event: HeatAlertWebhookEvent) -> AuthenticatedFarmerAccount | None:
-    """The alert's account: its own codes, with the union filled from the farmer cache when the partner omits it."""
+    """The alert's account: its own codes, with the union filled from the farmer cache when the partner omits it.
+
+    The cache is keyed by the looked-up mobile, never the partner's farmer_contact.
+    """
     union = (event.union_code or "").strip()
     society = (event.society_code or "").strip()
     farmer = (event.farmer_code or "").strip()
     if union and society and farmer:
         return AuthenticatedFarmerAccount(union_code=union, society_code=society, farmer_code=farmer)
-    mobile = normalize_phone_to_mobile(event.farmer_contact or "")
+    mobile = normalize_phone_to_mobile(event.farmer_mobile or "")
     accounts = authenticated_accounts(await fetch_authenticated_farmers(mobile)) if mobile else []
     matches = [
         a for a in accounts
@@ -208,7 +323,7 @@ async def _dial(event: HeatAlertWebhookEvent, species: str = "") -> str:
     for attempt in range(1, _ATTEMPTS + 1):
         try:
             return await outbound_call.initiate_call(
-                settings.raya_heat_alert_agent_id, event.farmer_contact, agent_args(event, species)
+                settings.raya_heat_alert_agent_id, event.farmer_mobile, agent_args(event, species)
             )
         except outbound_call.OutboundCallError as exc:
             if exc.retry_after is None or attempt == _ATTEMPTS:
@@ -256,8 +371,8 @@ async def context_for_call(session_id: str, mobile: str | None, call_type: str |
     """The heat alert this voice session answers, if it is one of our calls.
 
     Raya's session id for a call we placed is the call UUID it returned, so the
-    match is exact; the phone we rang in the last few hours is the fallback on an
-    outbound turn. Kept on the session once found.
+    match is exact; the looked-up mobile we rang in the last few hours is the
+    fallback on an outbound turn. Kept on the session once found.
     """
     cached = await get_cache(_session_key(session_id))
     if isinstance(cached, dict) and cached.get("event_id"):
@@ -295,7 +410,7 @@ async def _species(event: HeatAlertWebhookEvent, account: AuthenticatedFarmerAcc
     if not ids:
         return ""
     try:
-        mobile = normalize_phone_to_mobile(event.farmer_contact or "")
+        mobile = normalize_phone_to_mobile(event.farmer_mobile or "")
         envelope = await get_farmer_data_cached_only(mobile) if mobile else None
         for record in (envelope.farmers if envelope else None) or []:
             if account and record.farmerCode and not _same_code(record.farmerCode, account.farmer_code):
@@ -337,7 +452,7 @@ async def _placed_call(session_id: str, mobile: str | None) -> HeatAlertWebhookE
                     select(HeatAlertWebhookEvent)
                     .where(
                         placed,
-                        func.right(func.regexp_replace(HeatAlertWebhookEvent.farmer_contact, r"\D", "", "g"), 10) == mobile,
+                        HeatAlertWebhookEvent.farmer_mobile == mobile,
                         HeatAlertWebhookEvent.call_due_at > since,
                     )
                     .order_by(HeatAlertWebhookEvent.call_due_at.desc())
