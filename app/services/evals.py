@@ -123,13 +123,10 @@ async def _run_items(client: Any, name: str, run_name: str) -> list:
 
 
 async def _cases_at(client: Any, name: str, version: Any) -> dict:
-    """The dataset's cases as they were at that time, archived ones too, by id. Empty when
-    Langfuse can't say; the cases as they are now stand in."""
-    try:
-        items = await _pages(client.async_api.dataset_items.list, dataset_name=name, version=version)
-    except Exception as exc:
-        logger.warning("evals cases_at_unreadable version=%s error=%s", version, type(exc).__name__)
-        return {}
+    """The dataset's cases as they were at that time, archived ones too, by id. When Langfuse
+    can't say, this raises (503) rather than let today's copies, maybe edited since, stand next
+    to the run's replies."""
+    items = await _pages(client.async_api.dataset_items.list, dataset_name=name, version=version)
     return {item.id: item for item in items}
 
 
@@ -180,6 +177,11 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
             scores.setdefault(judge, []).append(verdict["score"])
     summary = {judge: {"mean": round(statistics.mean(v), 2), "scored": len(v)} for judge, v in sorted(scores.items())}
     return {"run": run_name, "cases": rows, "summary": {"cases": len(rows), "judges": summary}}
+
+
+def _replied(trace: Any) -> bool:
+    """Whether the run got a reply on this turn: a trace whose output isn't empty."""
+    return trace is not None and trace.output is not None and bool(_text(trace.output).strip())
 
 
 def _tools(trace: Any) -> list:
@@ -324,9 +326,10 @@ async def judge_case(client: Any, name: str, run_name: str, case_id: str, judge:
     item, _, _, matched = await _replayed(client, name, run_name, case_id)
     body = item.input if item is not None and isinstance(item.input, dict) else {}
     # The conversation as the run had it: each question as sent and the reply given. A question
-    # the run has no reply to leaves the case unjudged, rather than judged on the rest of it.
+    # the run has no reply to (no trace, or an empty one) leaves the case unjudged, rather than
+    # judged on the rest of it.
     turns = []
-    if all(trace is not None for trace in matched):
+    if all(_replied(trace) for trace in matched):
         for trace in matched:
             turns += [{"role": "user", "content": _text(trace.input)},
                       {"role": "assistant", "content": _text(trace.output)}]
