@@ -11,7 +11,7 @@ from langfuse.api import DatasetStatus
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
-from app.auth.jwt_auth import get_chat_user  # noqa: E402
+from app.auth.tester_auth import get_tester  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.routers import evals  # noqa: E402
 from app.services import evals as evals_service  # noqa: E402
@@ -123,7 +123,7 @@ def client(monkeypatch):
     monkeypatch.setattr(settings, "test_cases_raw_dataset", "cases")
     app = FastAPI()
     app.include_router(evals.router, prefix="/api")
-    app.dependency_overrides[get_chat_user] = lambda: {"phone": "1"}
+    app.dependency_overrides[get_tester] = lambda: {"sub": "kc-1", "id": "suraj"}
     return TestClient(app)
 
 

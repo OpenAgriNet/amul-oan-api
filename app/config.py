@@ -728,6 +728,10 @@ class Settings(BaseSettings):
     test_cases_route_enabled: bool = _get_bool_env("TEST_CASES_ROUTE_ENABLED", default=False)
     # The Langfuse dataset that keeps the cases. Unset, or no Langfuse: 503.
     test_cases_raw_dataset: Optional[str] = os.getenv("TEST_CASES_RAW_DATASET")
+    # Testers sign in to this Keycloak realm (its issuer URL) through this public client
+    # (app/auth/tester_auth.py). Unset: the test-case and run results routes answer 503.
+    test_cases_login_issuer: Optional[str] = os.getenv("TEST_CASES_LOGIN_ISSUER")
+    test_cases_login_client_id: Optional[str] = os.getenv("TEST_CASES_LOGIN_CLIENT_ID")
 
     # ── Debug view (/api/debug/, the dev UI's per-message Debug panel) ────────
     # On only with ENVIRONMENT=development as well (dev and previews, never prod):

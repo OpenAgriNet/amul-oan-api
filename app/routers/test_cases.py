@@ -4,7 +4,8 @@ Mounted only when TEST_CASES_ROUTE_ENABLED is on (main.py). POST / keeps one cas
 sent and labels a new one in the background. GET /options/ gives the screen its lists.
 GET / lists the cases as Langfuse keeps them, with phone and Aadhaar numbers cut and
 farmer codes hidden. Any tester can edit a case (PUT /{id}/), archive it or restore it
-(POST /{id}/archive/, /{id}/restore/); nothing is deleted.
+(POST /{id}/archive/, /{id}/restore/); nothing is deleted. Testers sign in with Keycloak
+(app/auth/tester_auth.py), and the case or change is put down to the one signed in.
 Turn text never goes to the logs.
 """
 import re
@@ -14,17 +15,13 @@ from typing import Any, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import JSONResponse
 
-from app.auth.jwt_auth import get_chat_user
+from app.auth.tester_auth import get_tester
 from app.services import test_cases as cases
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/test-cases", tags=["test-cases"], dependencies=[Depends(get_chat_user)])
-
-
-TESTERS = {tester["id"] for tester in cases.OPTIONS["testers"]}
-NO_TESTER = "Choose your name in the Tester box at the top."
+router = APIRouter(prefix="/test-cases", tags=["test-cases"], dependencies=[Depends(get_tester)])
 
 
 def _error(status_code: int, detail: str, loc: Optional[list] = None) -> JSONResponse:
@@ -47,8 +44,6 @@ def _strings(value: Any) -> bool:
 
 def _edit_problem(body: dict) -> Optional[str]:
     """What is wrong with an edit's fields, or None."""
-    if body.get("by") not in TESTERS:
-        return NO_TESTER
     if not isinstance(body.get("base"), str):
         return "Reload the dataset and edit again."
     turns = body.get("turns")
@@ -69,11 +64,13 @@ def _edit_problem(body: dict) -> Optional[str]:
 
 
 @router.post("/", status_code=202)
-async def submit_test_case(request: Request, background: BackgroundTasks):
-    """Keep one case as sent. 400 not a JSON object, 422 no turns, 503 no store."""
+async def submit_test_case(request: Request, background: BackgroundTasks, tester: dict = Depends(get_tester)):
+    """Keep one case as sent, with submitted_by set to the tester signed in. 400 not a JSON
+    object, 422 no turns, 503 no store."""
     body = await _body(request)
     if not isinstance(body, dict):
         return _error(400, "Payload must be a JSON object")
+    body = {**body, "submitted_by": tester["id"]}
     turns = body.get("turns")
     if not isinstance(turns, list) or not turns:
         return _error(422, "Add at least one turn.")
@@ -134,12 +131,12 @@ async def list_test_cases():
 
 
 @router.put("/{case_id}/")
-async def edit_test_case(case_id: str, request: Request):
-    """Body: by (a tester id), base (the case's updated_at from the list), and the fields to
-    change: description, case_types, tags, other_topic, language, persona and turns
-    [{role, content, from}], where from is the turn's index in the listed case. The text comes
-    from the masked list, so hidden numbers and codes are put back. 409 when the case changed
-    since it was listed or is archived, 422 for a field the screen should fix."""
+async def edit_test_case(case_id: str, request: Request, tester: dict = Depends(get_tester)):
+    """Body: base (the case's updated_at from the list) and the fields to change: description,
+    case_types, tags, other_topic, language, persona and turns [{role, content, from}], where
+    from is the turn's index in the listed case. The text comes from the masked list, so hidden
+    numbers and codes are put back. 409 when the case changed since it was listed or is
+    archived, 422 for a field the screen should fix."""
     body = await _body(request)
     if not isinstance(body, dict):
         return _error(400, "Payload must be a JSON object")
@@ -166,21 +163,16 @@ async def edit_test_case(case_id: str, request: Request):
                 place = f"Turn {where[1] + 1}" if where[0] == "turns" else f"The {where[0].replace('_', ' ')}"
                 return _error(422, f"{place} has {mark}, which stands for two different values in this test case. "
                                    "Write the number or code out in full.", list(where))
-            history = cases.with_history(item.metadata, "edited", body["by"])
+            history = cases.with_history(item.metadata, "edited", tester["id"])
             await cases.rewrite(*store, item, input=edited, metadata=history)
     except Exception as exc:
         logger.error("edit_test_case store_failed id=%s error=%s", case_id, type(exc).__name__)
         return _error(503, "Test case store is unavailable")
-    logger.info("edit_test_case edited id=%s by=%s turns=%s", case_id, body["by"], len(edited.get("turns") or []))
+    logger.info("edit_test_case edited id=%s by=%s turns=%s", case_id, tester["id"], len(edited.get("turns") or []))
     return {"id": case_id, "status": "edited"}
 
 
-async def _set_status(case_id: str, request: Request, status: str, action: str):
-    body = await _body(request)
-    if not isinstance(body, dict):
-        return _error(400, "Payload must be a JSON object")
-    if body.get("by") not in TESTERS:
-        return _error(422, NO_TESTER)
+async def _set_status(case_id: str, tester: dict, status: str, action: str):
     store = cases.store()
     if store is None:
         return _error(503, "Test case store is not configured")
@@ -190,23 +182,23 @@ async def _set_status(case_id: str, request: Request, status: str, action: str):
             if item is None:
                 return _error(404, "No such test case")
             if item.status != status:
-                history = cases.with_history(item.metadata, action, body["by"])
+                history = cases.with_history(item.metadata, action, tester["id"])
                 await cases.rewrite(*store, item, status=status, metadata=history)
     except Exception as exc:
         logger.error("%s_test_case store_failed id=%s error=%s", action, case_id, type(exc).__name__)
         return _error(503, "Test case store is unavailable")
-    logger.info("%s_test_case id=%s by=%s", action, case_id, body["by"])
+    logger.info("%s_test_case id=%s by=%s", action, case_id, tester["id"])
     return {"id": case_id, "status": action}
 
 
 @router.post("/{case_id}/archive/")
-async def archive_test_case(case_id: str, request: Request):
-    """Body {by}. Takes the case off the list; it stays in Langfuse and can be restored."""
-    return await _set_status(case_id, request, "ARCHIVED", "archived")
+async def archive_test_case(case_id: str, tester: dict = Depends(get_tester)):
+    """Takes the case off the list; it stays in Langfuse and can be restored."""
+    return await _set_status(case_id, tester, "ARCHIVED", "archived")
 
 
 @router.post("/{case_id}/restore/")
-async def restore_test_case(case_id: str, request: Request):
-    """Body {by}. Puts an archived case back on the list. Langfuse lists no archived items, so
+async def restore_test_case(case_id: str, tester: dict = Depends(get_tester)):
+    """Puts an archived case back on the list. Langfuse lists no archived items, so
     the screen offers this right after an archive (Undo); later, the id is enough."""
-    return await _set_status(case_id, request, "ACTIVE", "restored")
+    return await _set_status(case_id, tester, "ACTIVE", "restored")
