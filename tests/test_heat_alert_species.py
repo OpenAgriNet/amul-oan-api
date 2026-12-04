@@ -18,6 +18,6 @@ def test_species_comes_from_the_pashu_aadhaar_without_an_account(monkeypatch):
 
     monkeypatch.setattr(hac, "get_farmer_data_cached_only", no_cache)
     monkeypatch.setattr(hac, "fetch_animal_profile", profile)
-    event = SimpleNamespace(id="e", pashuaadhar_no="105147666373", tag_no="1", farmer_contact="9999999999")
+    event = SimpleNamespace(id="e", pashuaadhar_no="105147666373", tag_no="1", farmer_mobile="9999999999")
 
     assert asyncio.run(hac._species(event, None)) == "cow"

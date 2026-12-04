@@ -2,6 +2,7 @@
 import asyncio
 import os
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
@@ -14,7 +15,7 @@ def _run(monkeypatch, error, retries=0):
     scheduled, recorded = [], []
 
     async def claim(event_id):
-        return object()
+        return SimpleNamespace(farmer_mobile="9000000001")
 
     async def none(*a, **k):
         return None
@@ -46,7 +47,7 @@ def test_rate_limited_call_is_released_and_tried_again_in_two_to_four_minutes(mo
 
 
 def test_retries_stop_at_the_cap(monkeypatch):
-    scheduled, _ = _run(monkeypatch, OutboundCallError("rate_limited", retry_after=20), hac._RATE_LIMIT_RETRIES)
+    scheduled, _ = _run(monkeypatch, OutboundCallError("rate_limited", retry_after=20), hac._RETRIES)
     assert scheduled == []
 
 

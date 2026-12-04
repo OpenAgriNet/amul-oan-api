@@ -85,6 +85,9 @@ class HeatAlertWebhookEvent(WebhookBase):
     call_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     outbound_call_uuid: Mapped[str | None] = mapped_column(String(64))
     call_error: Mapped[str | None] = mapped_column(String(64))
+    # The farmer's mobile from Amul Pashudhan by the alert's Pashu Aadhaar: the only
+    # number the call and the WhatsApp go to (farmer_contact is the partner's, unused).
+    farmer_mobile: Mapped[str | None] = mapped_column(String(32))
 
     # Parsed timestamps (if parseable) improve queryability.
     ai_window_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
