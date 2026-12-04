@@ -21,7 +21,7 @@ import re
 import statistics
 import time
 import urllib.parse
-from typing import Any
+from typing import Any, Optional
 
 from app.services import test_cases as cases
 from helpers.utils import get_logger
@@ -50,6 +50,10 @@ _calls: dict = {}
 
 class NotFound(Exception):
     """No such run, or no such case in the run."""
+
+
+class NoCopyFromRun(Exception):
+    """Langfuse has no copy of a case from its run, and today's was edited since (503)."""
 
 
 async def _pages(fetch, **kwargs) -> list:
@@ -130,6 +134,27 @@ async def _cases_at(client: Any, name: str, version: Any) -> dict:
     return {item.id: item for item in items}
 
 
+def _edited_after(item: Any, when: Any) -> bool:
+    changed = getattr(item, "updated_at", None)
+    return changed is None or changed > when
+
+
+async def _case_at(client: Any, name: str, run_item: Any, then: Optional[dict] = None) -> Any:
+    """The case as it was when its run item was written: from then (the dataset at a time at or
+    after it) when it hasn't changed since, else from the dataset at its own turn. Today's copy
+    stands in only when it hasn't changed since either; one edited since raises NoCopyFromRun
+    rather than stand next to the run's replies. None for a case deleted since."""
+    case_id, when = run_item.dataset_item_id, run_item.created_at
+    item = (then or {}).get(case_id)
+    if item is None or _edited_after(item, when):
+        item = (await _cases_at(client, name, when)).get(case_id)
+    if item is None:
+        item = await cases.get_item(client, case_id)
+        if item is not None and _edited_after(item, when):
+            raise NoCopyFromRun(case_id)
+    return item
+
+
 async def list_runs(client: Any, name: str) -> dict:
     """The dataset's runs, newest first."""
     try:
@@ -153,11 +178,8 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
 
     async def row(run_item: Any) -> dict:
         async with gate:
-            item = then.get(run_item.dataset_item_id) or await cases.get_item(client, run_item.dataset_item_id)
-            # A case edited while the run went on shows as it was at its own turn, as its detail does.
-            changed = getattr(item, "updated_at", None)
-            if changed is not None and changed > run_item.created_at:
-                item = (await _cases_at(client, name, run_item.created_at)).get(item.id) or item
+            # As it was at its own turn, as its detail shows it, even if edited while the run went on.
+            item = await _case_at(client, name, run_item, then)
             try:
                 trace = await client.async_api.trace.get(run_item.trace_id, fields="core,scores")
             except Exception as exc:  # one unreadable trace leaves the rest of the run readable
@@ -206,7 +228,7 @@ async def _replayed(client: Any, name: str, run_name: str, case_id: str) -> tupl
     run_item = next((i for i in await _run_items(client, name, run_name) if i.dataset_item_id == case_id), None)
     if run_item is None:
         raise NotFound(case_id)
-    item = (await _cases_at(client, name, run_item.created_at)).get(case_id) or await cases.get_item(client, case_id)
+    item = await _case_at(client, name, run_item)
     last = await api.trace.get(run_item.trace_id, fields="core,scores")
     traces = (await api.sessions.get(last.session_id)).traces if last.session_id else [last]
     traces = sorted(traces, key=lambda t: t.timestamp)
