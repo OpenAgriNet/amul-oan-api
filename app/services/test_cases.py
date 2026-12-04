@@ -3,7 +3,8 @@
 The dataset is the data model. Each case is one item: ``input`` is the body exactly
 as the screen sent it, ``metadata.received_at`` is when it came in (Langfuse moves
 ``createdAt`` on every write), and ``metadata.label`` is its label once the labeller has
-run. Archiving an item in Langfuse takes it off the list.
+run. Archiving an item takes it off the list. Any tester can edit, archive or restore a case
+from the screen; the id stays, and ``metadata.history`` notes who did what and when.
 
 The labeller gives each new case a category and an answer type with Gemma 4 through
 LiteLLM, reached the way oan-evaluation's judge reaches it: SCENARIO_GEMMA_BASE_URL,
@@ -12,6 +13,8 @@ Testers, case types, tags and answer types are in assets/test_case_options.json.
 are the bot's features: a tester picks any as hints, and the category is the one feature
 the labeller files the case under.
 """
+import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -90,6 +93,33 @@ def case_id(body: dict) -> str:
     return str(uuid.uuid5(_ID_NAMESPACE, f"{(settings.test_cases_raw_dataset or '').strip()}:{digest}"))
 
 
+def _redis() -> Any:
+    from app.core.cache import redis_client
+    return redis_client
+
+
+@contextlib.asynccontextmanager
+async def writing(item_id: str):
+    """One write at a time to a stored case, across the app's workers (dev runs two). An edit,
+    archive or restore, and the labeller's label, each read the case, check it and write it back
+    whole, so two at once would lose one. The lock is a Redis key that lapses after 30 s, so a
+    crash can't keep it; TimeoutError when the case stays busy for 10 s."""
+    from app.core.cache import build_cache_key
+    client, key, token = _redis(), build_cache_key(item_id, "test_case_write"), uuid.uuid4().hex
+    for _ in range(100):
+        if await client.set(key, token, ex=30, nx=True):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise TimeoutError(f"test case {item_id} stayed busy")
+    try:
+        yield
+    finally:
+        # Only this holder's key: one that lapsed and was taken since stays with its new holder.
+        await client.eval("if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end "
+                          "return 0", 1, key, token)
+
+
 async def get_item(client: Any, item_id: str) -> Any:
     """The item as stored now, or None when there is none."""
     try:
@@ -158,6 +188,126 @@ def mask(value: Any) -> Any:
             parent[key] = node = node.copy()
             todo.extend((node, k) for k in (range(len(node)) if isinstance(node, list) else node))
     return top[0]
+
+
+# The marks mask() leaves in place of a number or a code.
+_HIDDEN = re.compile(r"\*{6}\d{4}|\[code\]")
+_HISTORY = 50  # the last edits, archives and restores kept with a case
+
+
+class HiddenValue(ValueError):
+    """An edit has a ******1234 or [code] that stands for two different values in the case.
+    args: the mark, then where it is, like ("turns", 2, "content")."""
+
+
+def _strings(value: Any) -> list:
+    found, todo = [], [value]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, str):
+            found.append(node)
+        elif isinstance(node, dict):
+            todo.extend(node.values())
+        elif isinstance(node, list):
+            todo.extend(node)
+    return found
+
+
+def _hidden(texts: list) -> dict:
+    """For each mark mask() would put in these texts, the values it would hide."""
+    hidden: dict = {}
+    for text in texts:
+        if _ID.fullmatch(text):
+            continue
+        for match in _CODE.finditer(text):
+            hidden.setdefault("[code]", set()).add(match.group(2))
+        for match in _LONG_NUMBER.finditer(_CODE.sub(lambda m: m.group(1) + "[code]", text)):
+            hidden.setdefault("******" + re.sub(r"\D", "", match.group())[-4:], set()).add(match.group())
+    return hidden
+
+
+def _unmask(sent: str, before: Any, hidden: dict) -> str:
+    """Text a tester edited in the masked list, with what the mask hid put back. Text left as
+    it was stays as stored. In changed text each mark gets the one value it hid in this field,
+    else in the case, and a mark that hid nothing was typed that way and stays."""
+    if isinstance(before, str) and sent.strip() == mask(before).strip():
+        return before
+    here = _hidden([before]) if isinstance(before, str) else {}
+
+    def put_back(match: re.Match) -> str:
+        values = here.get(match.group()) or hidden.get(match.group())
+        if not values:
+            return match.group()
+        if len(values) > 1:
+            raise HiddenValue(match.group())
+        return next(iter(values))
+
+    return _HIDDEN.sub(put_back, sent)
+
+
+def edited_input(stored: dict, edit: dict) -> dict:
+    """The case after an edit made on the masked list. What the edit leaves out stays as stored,
+    and so does what the screen doesn't edit: source, tester, chat, trace ids, original answers.
+    A turn with "from" (its index in the stored turns, same role) keeps the rest of that turn.
+    Raises HiddenValue."""
+    hidden = _hidden(_strings(stored))
+    case = dict(stored)
+
+    def text(sent: str, before: Any, *where: Any) -> str:
+        try:
+            return _unmask(sent, before, hidden)
+        except HiddenValue as exc:
+            raise HiddenValue(exc.args[0], where) from None
+
+    for key in ("case_types", "tags", "language", "persona"):
+        if key in edit:
+            case[key] = edit[key]
+    if "description" in edit:
+        case["description"] = text(edit["description"], stored.get("description"), "description")
+    if edit.get("other_topic"):
+        case["other_topic"] = text(edit["other_topic"], stored.get("other_topic"), "other_topic")
+    elif "other_topic" in edit:
+        case.pop("other_topic", None)
+    if "turns" in edit:
+        old = stored.get("turns") if isinstance(stored.get("turns"), list) else []
+        turns = []
+        for n, turn in enumerate(edit["turns"]):
+            at = turn.get("from")
+            source = old[at] if isinstance(at, int) and 0 <= at < len(old) and isinstance(old[at], dict) else {}
+            source = source if source.get("role") == turn["role"] else {}
+            content = text(turn["content"], source.get("content"), "turns", n, "content")
+            kept = {**source, "role": turn["role"], "content": content}
+            # A chat turn changed for the first time keeps what it said, as one changed before
+            # the case was sent does.
+            if (stored.get("source") == "chat" and source and "original_content" not in source
+                    and content != source.get("content")):
+                kept["original_content"] = source.get("content")
+            turns.append(kept)
+        case["turns"] = turns
+    return case
+
+
+def with_history(metadata: Any, action: str, by: str) -> dict:
+    """The case's metadata with one more line of history: what was done, by which tester, when."""
+    meta = dict(metadata) if isinstance(metadata, dict) else {}
+    past = meta.get("history") if isinstance(meta.get("history"), list) else []
+    entry = {"action": action, "by": by, "at": datetime.now(timezone.utc).isoformat()}
+    meta["history"] = [*past, entry][-_HISTORY:]
+    return meta
+
+
+def stamp(item: Any) -> str:
+    """When the item was last written: an edit made on an older copy is refused."""
+    at = getattr(item, "updated_at", None)
+    return at.isoformat() if at else ""
+
+
+async def rewrite(client: Any, name: str, item: Any, **changes: Any) -> None:
+    """Write a stored item again with these changes, sending each field so none is lost."""
+    fields = {"input": item.input, "metadata": item.metadata, "status": item.status}
+    if getattr(item, "expected_output", None) is not None:
+        fields["expected_output"] = item.expected_output
+    await save_case(client, name, item.id, **{**fields, **changes})
 
 
 def labeller_on() -> bool:
@@ -246,8 +396,14 @@ async def label_case(client: Any, name: str, item_id: str, body: dict, metadata:
             logger.warning("test_case_label failed id=%s reason=bad_reply", item_id)
             return
         label.update(model=_model(), labelled_at=datetime.now(timezone.utc).isoformat())
-        # Only metadata is sent, so Langfuse keeps the input, status and expected output.
-        await save_case(client, name, item_id, metadata={**metadata, "label": label})
+        async with writing(item_id):
+            # The case may have been edited or archived while the model ran: the label joins its
+            # metadata as stored now. Only metadata is sent, so Langfuse keeps the rest.
+            item = await get_item(client, item_id)
+            if item is None:
+                return
+            stored = item.metadata if isinstance(item.metadata, dict) else metadata
+            await save_case(client, name, item_id, metadata={**stored, "label": label})
         logger.info(
             "test_case_label saved id=%s category=%s answer_type=%s", item_id, label["category"], label["answer_type"]
         )
