@@ -461,6 +461,20 @@ def test_a_request_that_comes_in_while_another_holds_the_session_takes_it_over(r
     _in_redis(redis_port, monkeypatch, _steps)
 
 
+def test_the_epoch_key_expires_no_sooner_than_the_takeover_record(redis_port, monkeypatch):
+    """#424: the epoch key used to stay in Redis forever, one per voice session."""
+    async def _steps(redis):
+        epoch_key = utils._session_epoch_key("call-1")
+        await utils.claim_session_request_ownership("call-1")
+        assert settings.session_owner_ttl_seconds < await redis.ttl(epoch_key) <= utils.DEFAULT_CACHE_TTL
+
+        await utils.claim_session_request_ownership("call-1")
+        takeover_ttl = await redis.ttl(utils._session_takeover_key("call-1"))
+        assert takeover_ttl > 0 and await redis.ttl(epoch_key) >= takeover_ttl
+
+    _in_redis(redis_port, monkeypatch, _steps)
+
+
 def test_a_request_taking_over_an_older_builds_token_starts_its_own_utterance(redis_port, monkeypatch):
     async def _steps(redis):
         await redis.set(utils._session_owner_key("call-1"), "5:2b8e0c3a-1f4d-4c7e-9a3b-0d2e1f3a4b5c", ex=120)

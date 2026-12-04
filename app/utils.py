@@ -57,9 +57,13 @@ def _session_takeover_key(session_id: str) -> str:
 # finds another still holding the session takes its utterance, and records its own
 # trace id under that one's epoch, for it to read once it finds itself stale. A token
 # of another form (an older build's) names no utterance: the request starts its own.
+# The epoch key expires with the takeover record, renewed on every claim, so a session
+# leaves nothing behind (#424). It must not expire sooner: an epoch counted again from
+# 1 would find the takeover record's old entries.
 _CLAIM_SCRIPT = """
 local previous = redis.call('get', KEYS[2])
 local epoch = redis.call('incr', KEYS[1])
+redis.call('expire', KEYS[1], tonumber(ARGV[3]))
 local utterance = ARGV[1]
 if previous then
     utterance = string.match(previous, '^%d+:%x+:(%x+)$') or ARGV[1]
@@ -85,7 +89,8 @@ async def claim_session_request_ownership(session_id: str) -> SessionRequestOwne
         _session_takeover_key(session_id),
         trace_id,
         str(settings.session_owner_ttl_seconds),
-        # As long as the conversation's history: a request reads it before its turn ends.
+        # The takeover record and the epoch key: as long as the conversation's history,
+        # since a request reads the takeover before its turn ends.
         str(DEFAULT_CACHE_TTL),
     )
     return SessionRequestOwner(
