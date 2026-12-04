@@ -62,6 +62,7 @@ class FarmerContext(BaseModel):
     session_id: Optional[str] = Field(default=None, description="Session id, used for the AI-call booking idempotency guard and the voice session.")
     lang_code: str = Field(description="The language code of the user's question.", default='gu')
     target_lang: str = Field(description="The target language for the response (gu=Gujarati, en=English).", default='gu')
+    reply_language_switches: bool = Field(default=False, description="The caller switches reply language by asking (voice static-token client): target_lang is what they asked for.")
     provider: Optional[Literal['RAYA']] = Field(default=None, description="The provider for the voice service - can be RAYA or None.")
     process_id: Optional[str] = Field(default=None, description="The process ID for tracking and hold messages.")
     moderation_str: Optional[str] = Field(default=None, description="The moderation result of the user's question (chat).")

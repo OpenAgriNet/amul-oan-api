@@ -403,7 +403,9 @@ class VoiceSink:
         if (
             self._last_emitted_sig_char in {".", "!", "?", "।"}
             and first_sig is not None
-            and re.match(r"[A-Za-z઀-૿]", first_sig)
+            # Any script's letter: a Hindi, Marathi, Bengali or Punjabi sentence
+            # after a full stop needs the space as much as a Gujarati one.
+            and (re.match(r"[A-Za-z઀-૿]", first_sig) or first_sig.isalpha())
             and not text[0].isspace()
         ):
             text = " " + text

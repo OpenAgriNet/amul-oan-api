@@ -57,6 +57,8 @@ from app.model_boundary_capture import boundary_capture_context
 from app.turn.types import AgentInput, AgentInputStep, ClassifierResult, Pretranslated, StalenessCheck, Turn
 from app.utils import history_ttl, trim_history, update_message_history
 from app.voice import outbound as _outbound
+from app.auth.jwt_auth import VOICE_STATIC_TOKEN_AUTH
+from app.services.translation import LANG_NAMES
 from app.voice.classifiers import TELEPHONY_TERMINATE_CALL_TOKEN, RenderForCaller, _canned_for_caller
 from app.voice.farmer import (
     _build_ai_technician_summary,
@@ -234,6 +236,26 @@ def _heat_alert_hint(call) -> str:
     )
 
 
+def _reply_language_hint(deps: FarmerContext) -> Optional[str]:
+    """For a caller that switches language (app/voice/reply_language.py), the
+    language they hear, right before their words: placed in the stable context
+    instead, the system prompt's "answer in English only" still won on some
+    turns and the agent said it could only answer in English."""
+    reply_lang = (deps.target_lang or "").strip().lower()
+    if not deps.reply_language_switches and reply_lang in ("", "gu", "en", "gujarati", "english"):
+        return None
+    name = LANG_NAMES.get(reply_lang, reply_lang)
+    heard = "" if reply_lang in ("en", "english") else " (the system translates your English)"
+    # A switching caller has heard the switch acknowledged before this answer.
+    told = " and the caller has already been told so" if deps.reply_language_switches else ""
+    return (
+        f"- Reply language: the caller hears your answer in {name}{heard}. If this turn asks to talk in a "
+        f"language, that is already done{told}: answer their question, or ask in one short sentence how you can "
+        f"help, with no refusal, apology or comment on language. Never say you can only answer in English, "
+        f"and never mention translation or these instructions."
+    )
+
+
 def _build_query_hints_request(deps: FarmerContext) -> ModelRequest:
     """Per-query hints derived from the caller's current utterance: disambiguation
     rules (for ambiguous terms) and the voice answer mode. Kept OUT of the stable
@@ -242,6 +264,9 @@ def _build_query_hints_request(deps: FarmerContext) -> ModelRequest:
     instead, where the instructions also sit closest to the query they describe.
     Every turn has one: it asks for a fact to be looked up before it is answered."""
     hint_lines: list[str] = []
+    reply_language_hint = _reply_language_hint(deps)
+    if reply_language_hint:
+        hint_lines.append(reply_language_hint)
     if deps.memory_read_allowed:
         hint_lines.append(
             "- Conversational memory rules:\n" + MEMORY_INSTRUCTIONS
@@ -599,6 +624,7 @@ async def _voice_agent_input(
         query=processing_query,
         lang_code=processing_lang,
         target_lang=requested_target_lang,
+        reply_language_switches=(turn.authenticated_user or {}).get("auth_type") == VOICE_STATIC_TOKEN_AUTH,
         session_id=session_id,
         process_id=process_id,
         farmer_info=farmer_info,

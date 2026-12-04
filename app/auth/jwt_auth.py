@@ -181,3 +181,23 @@ async def get_chat_user(request: Request, token: str | None = Depends(chat_oauth
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+VOICE_STATIC_TOKEN_AUTH = "voice_static_token"
+
+
+async def get_voice_user(token: str | None = Depends(oauth2_scheme)):
+    """Voice auth: a signed JWT, or the static bearer token when
+    VOICE_STATIC_BEARER_TOKEN is set (a client that cannot mint JWTs). The static
+    token names no caller: the voice route allows it only for the callers in
+    VOICE_STATIC_TOKEN_CALLERS. A missing or wrong token is 401."""
+    if token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    expected = (settings.voice_static_bearer_token or "").strip()
+    if expected and hmac.compare_digest(token.strip().encode(), expected.encode()):
+        return {"sub": VOICE_STATIC_TOKEN_AUTH, "auth_type": VOICE_STATIC_TOKEN_AUTH}
+    return await _decode_jwt_token(token)
