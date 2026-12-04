@@ -2,6 +2,7 @@ import pytest
 
 from agents import farmer_context
 from agents.tools.models.animal import AnimalModel
+from agents.tools.models.cvcc import CvccHealthResponseModel
 from agents.tools.models.farmer import FarmerModel
 
 
@@ -97,8 +98,48 @@ async def test_chat_context_reports_explicit_farmer_not_found(monkeypatch):
     markdown, unions, location = bundle.markdown, bundle.unions, bundle.location
 
     assert "No farmer information found" in markdown
+    assert "9000000000" not in markdown
     assert unions == []
     assert location == {}
+
+
+@pytest.mark.asyncio
+async def test_chat_context_keeps_the_farmers_phone_out_of_the_prompt(monkeypatch):
+    """#408: this markdown is the prompt, and the prompt is stored with the trace."""
+    phone = "9876501234"
+
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Kaira",
+            "unionCode": "U-KAIRA",
+            "societyCode": "S1",
+            "farmerCode": "F1",
+            "farmerName": "Farmer One",
+            "mobileNumber": phone,
+            "tagNo": "TAG-OWNED",
+        })]
+
+    async def animal(tag, **kwargs):
+        return AnimalModel.model_validate({"tagNumber": tag, "breed": "Gir"})
+
+    async def cvcc(tag, **kwargs):
+        return CvccHealthResponseModel.model_validate(
+            {"msg": "found", "data": {"Tag": tag, "Farmer mobile number": phone}}
+        )
+
+    async def technicians(**kwargs):
+        return []
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_animal_profile", animal)
+    monkeypatch.setattr(farmer_context, "fetch_cvcc_health", cvcc)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+
+    markdown = (await farmer_context.get_farmer_context_bundle_by_mobile(phone)).markdown
+
+    assert "farmer one" in markdown
+    assert "CVCC health details" in markdown
+    assert phone not in markdown
 
 
 @pytest.mark.asyncio

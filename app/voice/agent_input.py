@@ -81,13 +81,13 @@ def _runtime_context_message(deps: FarmerContext) -> str:
     Voice's ``FarmerContext.get_runtime_context_message``, for this repo's
     FarmerContext, whose identity predicate lives in farmer_identity.
     """
+    # Only whether there is a mobile, never the number: this message is stored
+    # with the trace, and the tools read the number from deps.
     lines = [
         "Runtime context for this turn:",
         f"- Signed-in session: {'yes' if deps.signed_in else 'no'}",
         f"- Normalized mobile available: {'yes' if deps.mobile else 'no'}",
     ]
-    if deps.mobile:
-        lines.append(f"- Normalized mobile: {deps.mobile}")
     if deps.farmer_unions:
         lines.append(f"- Farmer unions: {', '.join(deps.farmer_unions)}")
     lines.append("- Core loop language: English")
