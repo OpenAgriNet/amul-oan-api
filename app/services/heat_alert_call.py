@@ -134,7 +134,7 @@ async def farmer_mobile(pashuaadhar_no: str | None) -> str | None:
     except httpx.HTTPError as exc:
         raise MobileLookupFailed(type(exc).__name__) from None
     status = response.status_code
-    if status >= 500 or status in (401, 403, 429):
+    if status >= 500 or status in (401, 403, 408, 429):
         raise MobileLookupFailed(f"http_{status}")
     if status != 200:
         return None
@@ -176,7 +176,7 @@ def schedule(event_id: uuid.UUID, due_at: datetime, retries: int = 0) -> None:
 
 def _retry_later(event_id: uuid.UUID, retries: int) -> None:
     delay = _RETRY_SECONDS * (1 + random.random())
-    schedule(event_id, datetime.now(timezone.utc) + timedelta(seconds=delay), retries + 1)
+    schedule(event_id, datetime.now(timezone.utc) + timedelta(seconds=delay), retries)
 
 
 async def call_farmer(event_id: uuid.UUID, retries: int = 0) -> None:
@@ -186,18 +186,24 @@ async def call_farmer(event_id: uuid.UUID, retries: int = 0) -> None:
     if not event.farmer_mobile:
         try:
             mobile = await farmer_mobile(event.pashuaadhar_no)
-        except MobileLookupFailed as exc:
-            retry = retries < _RETRIES
+            if mobile:
+                await _record(event_id, farmer_mobile=mobile)
+        except Exception as exc:
+            cause = str(exc) if isinstance(exc, MobileLookupFailed) else type(exc).__name__
+            # The claim stops at the AI window's end, so a lookup outage is retried until then,
+            # without using up the dial's rate-limit retries; with no window end, the cap holds.
+            windowed = getattr(event, "ai_window_end_at", None) is not None
+            retry = windowed or retries < _RETRIES
             logger.log(
                 logging.WARNING if retry else logging.ERROR,
-                "Heat-alert call not placed id=%s reason=mobile_lookup_failed cause=%s retry=%s", event_id, exc, retry,
+                "Heat-alert call not placed id=%s reason=mobile_lookup_failed cause=%s retry=%s", event_id, cause, retry,
                 extra={"event": "heat_alert_call_not_placed", "step": "heat_alert_call",
                        "error_type": "mobile_lookup_failed", "outcome": "degraded" if retry else "error"},
             )
             # Released like a refused dial: a retry, or a restart's recover(), asks again.
             await _record(event_id, called=False, call_error="mobile_lookup_failed")
             if retry:
-                _retry_later(event_id, retries)
+                _retry_later(event_id, retries if windowed else retries + 1)
             return
         if not mobile:
             logger.warning(
@@ -208,7 +214,6 @@ async def call_farmer(event_id: uuid.UUID, retries: int = 0) -> None:
             await _record(event_id, call_error="mobile_not_found")
             return
         event.farmer_mobile = mobile
-        await _record(event_id, farmer_mobile=mobile)
     skip = await _reason_not_to_call(event)
     if skip:
         logger.info("Heat-alert call skipped id=%s reason=%s", event_id, skip)
@@ -233,15 +238,14 @@ async def call_farmer(event_id: uuid.UUID, retries: int = 0) -> None:
         # A definite refusal releases the claim; an ambiguous one keeps it, the call may exist.
         await _record(event_id, called=exc.ambiguous, call_error=str(exc)[:64])
         if retry:
-            _retry_later(event_id, retries)
+            _retry_later(event_id, retries + 1)
         return
     logger.info("Heat-alert call placed id=%s call_uuid=%s", event_id, call_uuid)
     await _record(event_id, outbound_call_uuid=call_uuid)
 
 
 async def _reason_not_to_call(event: HeatAlertWebhookEvent) -> str | None:
-    only = _only_numbers()
-    if only and outbound_call.mobile_number(event.farmer_mobile) not in only:
+    if not allowed(event.farmer_mobile):
         return "not_in_only_numbers"
     if await _has_pending_ticket(event):
         return "pending_ticket"
@@ -249,8 +253,14 @@ async def _reason_not_to_call(event: HeatAlertWebhookEvent) -> str | None:
 
 
 def _only_numbers() -> set[str]:
-    """HEAT_ALERT_CALL_ONLY_NUMBERS, for a test phase: when set, no one else is rung."""
+    """HEAT_ALERT_CALL_ONLY_NUMBERS, for a test phase: when set, no one else is rung or messaged."""
     return {n.strip() for n in settings.heat_alert_call_only_numbers.split(",") if n.strip()}
+
+
+def allowed(mobile: str | None) -> bool:
+    """The looked-up mobile may be rung or messaged (HEAT_ALERT_CALL_ONLY_NUMBERS unset, or lists it)."""
+    only = _only_numbers()
+    return not only or outbound_call.mobile_number(mobile) in only
 
 
 async def _has_pending_ticket(event: HeatAlertWebhookEvent) -> bool:

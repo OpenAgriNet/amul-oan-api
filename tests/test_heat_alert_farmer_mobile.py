@@ -5,6 +5,8 @@ import os
 import uuid
 from types import SimpleNamespace
 
+from datetime import datetime, timedelta, timezone
+
 import httpx
 import pytest
 
@@ -73,7 +75,8 @@ def test_an_answer_without_a_usable_mobile_is_none(monkeypatch, reply):
 
 
 @pytest.mark.parametrize("reply", [
-    httpx.ReadTimeout("slow"), httpx.ConnectError("down"), (500, "oops"), (503, None), (401, None), (429, None),
+    httpx.ReadTimeout("slow"), httpx.ConnectError("down"), (500, "oops"), (503, None), (401, None), (408, None),
+    (429, None),
     (200, "<html>"),
 ])
 def test_no_answer_raises_so_the_call_can_retry(monkeypatch, reply):
@@ -91,11 +94,11 @@ def test_no_pashu_aadhaar_asks_nothing_and_no_token_fails(monkeypatch):
     assert client.gets == []
 
 
-def _call(monkeypatch, lookup, only="", retries=0, stored=None):
+def _call(monkeypatch, lookup, only="", retries=0, stored=None, window_end=None, store_fails=False):
     """Run call_farmer on an alert whose partner contact is PARTNER; return dials, records, reschedules."""
     dialled, recorded, scheduled = [], [], []
     event = SimpleNamespace(id="e", alert_id="a1", pashuaadhar_no="106546692042", tag_no="1", farmer_contact=PARTNER,
-                            farmer_mobile=stored)
+                            farmer_mobile=stored, ai_window_end_at=window_end)
 
     async def claim(event_id):
         return event
@@ -114,6 +117,8 @@ def _call(monkeypatch, lookup, only="", retries=0, stored=None):
         return "call-uuid"
 
     async def record(event_id, **values):
+        if store_fails and "farmer_mobile" in values:
+            raise RuntimeError("db down")
         recorded.append(values)
 
     monkeypatch.setattr(hac, "_claim", claim)
@@ -139,6 +144,10 @@ async def _none(pashuaadhar_no):
 
 async def _down(pashuaadhar_no):
     raise hac.MobileLookupFailed("ReadTimeout")
+
+
+async def _raise(exc):
+    raise exc
 
 
 def test_the_call_rings_the_looked_up_mobile_and_keeps_it(monkeypatch):
@@ -171,6 +180,24 @@ def test_a_failed_lookup_rings_no_one_and_is_tried_again_while_retries_last(monk
     assert dialled == [] and scheduled == []
 
 
+def test_with_an_ai_window_a_failed_lookup_is_retried_until_it_closes_without_using_dial_retries(monkeypatch):
+    """The claim refuses a row past its window end, so the window, not the counter, ends the retries."""
+    window_end = datetime.now(timezone.utc) + timedelta(hours=6)
+    dialled, recorded, scheduled = _call(monkeypatch, _down, retries=hac._RETRIES, window_end=window_end)
+    assert dialled == []
+    [(_, _due, retries)] = scheduled
+    assert retries == hac._RETRIES
+
+
+@pytest.mark.parametrize("lookup,store_fails", [(_registered, True), (lambda pa: _raise(RuntimeError("bug")), False)])
+def test_an_unexpected_error_after_the_claim_releases_it_and_retries(monkeypatch, lookup, store_fails):
+    """Not left claimed with no reason, where neither a retry nor a restart would ever ring it."""
+    dialled, recorded, scheduled = _call(monkeypatch, lookup, store_fails=store_fails)
+    assert dialled == []
+    assert recorded == [{"called": False, "call_error": "mobile_lookup_failed"}]
+    assert len(scheduled) == 1
+
+
 def test_the_allowlist_checks_the_looked_up_mobile_not_the_partner_contact(monkeypatch):
     dialled, recorded, _ = _call(monkeypatch, _registered, only=PARTNER)
     assert dialled == []
@@ -178,3 +205,35 @@ def test_the_allowlist_checks_the_looked_up_mobile_not_the_partner_contact(monke
 
     dialled, _, _ = _call(monkeypatch, _registered, only=REGISTERED)
     assert dialled == [REGISTERED]
+
+
+def test_the_account_comes_from_the_looked_up_mobile(monkeypatch):
+    asked = []
+
+    async def farmers(mobile):
+        asked.append(mobile)
+        return None
+
+    monkeypatch.setattr(hac, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(hac, "authenticated_accounts", lambda envelope: [])
+    event = SimpleNamespace(union_code="", society_code="0958", farmer_code="0172", farmer_contact=PARTNER,
+                            farmer_mobile=REGISTERED)
+    asyncio.run(hac._account(event))
+    assert asked == [REGISTERED]
+
+
+def test_ingest_keeps_nothing_and_says_why_when_the_lookup_fails(monkeypatch, caplog):
+    recorded = []
+
+    async def record(event_id, **values):
+        recorded.append(values)
+
+    monkeypatch.setattr(hac, "_record", record)
+    monkeypatch.setattr(hac, "farmer_mobile", _down)
+    assert asyncio.run(hac.store_farmer_mobile(uuid.uuid4(), "106546692042")) is None
+    assert recorded == []
+    assert "reason=mobile_lookup_failed:ReadTimeout" in caplog.text
+
+    monkeypatch.setattr(hac, "farmer_mobile", _registered)
+    assert asyncio.run(hac.store_farmer_mobile(uuid.uuid4(), "106546692042")) == REGISTERED
+    assert recorded == [{"farmer_mobile": REGISTERED}]

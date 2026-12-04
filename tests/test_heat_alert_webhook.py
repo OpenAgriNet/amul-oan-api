@@ -192,6 +192,19 @@ def test_whatsapp_goes_to_the_looked_up_mobile_and_nowhere_without_one(wired, mo
     assert len(db.rows) == 3 and len(scheduled) == 3
     assert len(whatsapp.posts) == 1 and len(db.updates) == 1
 
+    # In a test phase (HEAT_ALERT_CALL_ONLY_NUMBERS set) an unlisted registered farmer gets no WhatsApp either.
+    monkeypatch.setattr(heat_alert_call, "farmer_mobile", lambda pa: _found(MOBILES.get(pa)))
+    monkeypatch.setattr(settings, "heat_alert_call_only_numbers", "9000000009")
+    unlisted = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "115"}, headers=AUTH)
+    assert unlisted.status_code == 202 and len(whatsapp.posts) == 1
+    monkeypatch.setattr(settings, "heat_alert_call_only_numbers", "9000000001")
+    listed = client.post("/api/webhooks/alerts", json={**PAYLOAD, "alertID": "116"}, headers=AUTH)
+    assert listed.status_code == 202 and [p["json"]["mobile"] for p in whatsapp.posts] == ["9000000001"] * 2
+
+
+async def _found(mobile):
+    return mobile
+
 
 def test_auth_fails_closed(wired, monkeypatch):
     client, db, whatsapp = wired
