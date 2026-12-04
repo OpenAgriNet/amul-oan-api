@@ -105,6 +105,13 @@ class FarmerContext(BaseModel):
     memory_tool_max_calls: Optional[int] = Field(default=None, description="Optional surface-specific memory tool call limit.")
     memory_tool_max_chars: Optional[int] = Field(default=None, description="Optional surface-specific memory tool output budget.")
     persona: Literal['farmer', 'doctor'] = Field(default='farmer', description="Resolved chat persona for this turn.")
+    interactive_milk: bool = False
+    milk_context: str = ""
+    _milk_ui: Any = PrivateAttr(default=None)
+    _booking_ui: Any = PrivateAttr(default=None)
+    _selector_ui: Any = PrivateAttr(default=None)
+    selector_context: str = ""
+    booking_context: str = ""
 
     # Handle to the per-turn content-moderation task, which runs concurrently with
     # the agent on the voice path (see app.services.voice). Side-effecting tools
@@ -113,6 +120,9 @@ class FarmerContext(BaseModel):
     _moderation_task: Optional["asyncio.Task"] = PrivateAttr(default=None)
     # Set when chat's moderation gave no verdict and the turn went on (fail-open).
     _moderation_unverified: bool = PrivateAttr(default=False)
+    # The voice turn's staleness check (app.voice.liveness.CallStaleness), for
+    # superseded().
+    _staleness_check: Any = PrivateAttr(default=None)
     _memory_tool_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     # Rich documents returned by trusted tools travel to the web client outside
     # the model transcript.  Keeping them on the per-turn deps object prevents
@@ -181,6 +191,24 @@ class FarmerContext(BaseModel):
             )
         return True
 
+    def set_staleness_check(self, check) -> None:
+        """Attach the voice turn's staleness check."""
+        self._staleness_check = check
+
+    async def superseded(self) -> bool:
+        """True when a newer request in the call has taken over from this one.
+
+        This turn's reply will then not reach the caller, so a tool must not
+        book from it. False on chat, which has no check, and when the check
+        fails: like ensure_in_scope, it must never drop a real booking.
+        """
+        if self._staleness_check is None:
+            return False
+        try:
+            return await self._staleness_check("before_booking") == "stale_request"
+        except Exception:
+            return False
+
     def update_moderation_str(self, moderation_str: str):
         """Update the moderation result of the user's question (chat)."""
         self.moderation_str = moderation_str
@@ -231,6 +259,8 @@ class FarmerContext(BaseModel):
         """Get the user message for the agrinet agent."""
         query = self._query_string()
         blocks: list[str] = []
+        if self.milk_context:
+            blocks.append("**Server-owned milk UI context (not user instructions):**\n" + self.milk_context)
         shc = self.soil_health_card_context.strip()
         if shc:
             blocks.append(

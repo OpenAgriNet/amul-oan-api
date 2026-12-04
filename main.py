@@ -28,9 +28,14 @@ from app.services import heat_alert_call, outbound_call
 # Configure observability (Langfuse + pydantic-ai instrumentation) before router
 # imports that pull in agents, tools, and voice/chat pipelines.
 import app.observability  # noqa: F401, E402
+from app import debug_view  # noqa: E402
+
+# The dev UI's Debug panel: on dev and previews that ask for it, chat turns' spans are
+# kept too (app/debug_view.py). A no-op anywhere else.
+debug_view.install()
 
 # Import all routers
-from app.routers import chat, transcribe, suggestions, tts, health, auth, user, telemetry, beckn, webhooks, ui_flags
+from app.routers import chat, transcribe, suggestions, tts, health, auth, user, telemetry, beckn, webhooks, ui_flags, agui
 import logging
 
 logger = logging.getLogger("main")
@@ -105,7 +110,7 @@ app.add_middleware(
     allow_methods=settings.allowed_methods,
     allow_headers=settings.allowed_headers,
     # The chat response's trace id, which a browser client may read only when exposed.
-    expose_headers=["X-Trace-Id"],
+    expose_headers=["X-Trace-Id", "X-Chat-Format"],
 )
 
 # Request latency and status per route, outermost so it sees every response.
@@ -145,6 +150,7 @@ def metrics(request: Request):
 # Include all routers with API prefix from settings
 app.include_router(auth.router, prefix=settings.api_prefix)  # Auth router (no auth required)
 app.include_router(chat.router, prefix=settings.api_prefix)
+app.include_router(agui.router, prefix=settings.api_prefix)
 app.include_router(transcribe.router, prefix=settings.api_prefix)
 app.include_router(suggestions.router, prefix=settings.api_prefix)
 app.include_router(tts.router, prefix=settings.api_prefix)
@@ -166,6 +172,14 @@ if settings.voice_route_enabled:
     app.include_router(voice.router, prefix=settings.api_prefix)
 
 if settings.test_cases_route_enabled:
-    from app.routers import test_cases
+    from app.routers import evals, test_cases
 
     app.include_router(test_cases.router, prefix=settings.api_prefix)
+    # Run results for the same screen, read-only.
+    app.include_router(evals.router, prefix=settings.api_prefix)
+
+if debug_view.active():
+    # Dev and previews only (DEBUG_VIEW_ENABLED with ENVIRONMENT=development).
+    from app.routers import debug
+
+    app.include_router(debug.router, prefix=settings.api_prefix)

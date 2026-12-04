@@ -4,11 +4,15 @@ from pydantic_ai import Tool
 
 from agents.tools.telemetry import reporting
 from agents.tools.fodderinfo import FODDER_TOOLS, prepare_fodder_tool
+from agents.tools.listings import request_cattle_listings, request_fodder_listings, prepare_fodder_request, prepare_legacy_fodder
 
-from agents.tools.ai_call import create_ai_call, prepare_create_ai_call
+from agents.tools.ai_call import create_ai_call, prepare_create_ai_call, request_ai_booking, prepare_interactive_booking
 from agents.tools.milk_collection import (
     get_farmer_milk_collection_details,
     prepare_get_farmer_milk_collection_details,
+    request_milk_records,
+    read_displayed_milk_records,
+    prepare_interactive_milk,
 )
 from agents.tools.bonus import (
     get_farmer_bonus_amount,
@@ -24,6 +28,7 @@ from agents.tools.vet_offices import find_nearby_vet_offices
 from agents.tools.union_schemes import get_union_scheme_data, prepare_get_union_scheme_data
 from agents.tools.loan import check_loan_eligibility, prepare_check_loan_eligibility
 from agents.tools.vistaar import (
+    request_mandi_prices, request_scheme_info, prepare_selector_tool, prepare_text_selector_tool,
     get_vistaar_weather,
     get_vistaar_mandi_prices,
     get_vistaar_scheme_info,
@@ -45,7 +50,15 @@ from agents.tools.vistaar_pmkisan import (
 )
 
 TOOLS = [
-    *(Tool(reporting(tool), prepare=prepare_fodder_tool) for tool in FODDER_TOOLS),
+    Tool(reporting(request_cattle_listings), prepare=prepare_selector_tool),
+    Tool(reporting(request_fodder_listings), prepare=prepare_fodder_request),
+    Tool(reporting(request_mandi_prices), prepare=prepare_selector_tool),
+    Tool(reporting(request_scheme_info), prepare=prepare_selector_tool),
+    Tool(reporting(request_ai_booking), prepare=prepare_interactive_booking),
+    Tool(reporting(request_milk_records), prepare=prepare_interactive_milk),
+    Tool(reporting(read_displayed_milk_records), prepare=prepare_interactive_milk),
+    *(Tool(reporting(tool), prepare=prepare_fodder_tool if tool.__name__ == "lookup_fodder_locations" else prepare_legacy_fodder)
+      for tool in FODDER_TOOLS),
     # # Search Terms
 
     # Search Documents
@@ -120,6 +133,7 @@ TOOLS = [
 
     Tool(
         reporting(get_verified_cattle_listings),
+        prepare=prepare_text_selector_tool,
         takes_ctx=True,
         docstring_format='auto',
         require_parameter_descriptions=True,
@@ -195,12 +209,14 @@ TOOLS.extend([
     ),
     Tool(
         reporting(get_vistaar_mandi_prices),
+        prepare=prepare_text_selector_tool,
         takes_ctx=True,
         docstring_format='auto',
         require_parameter_descriptions=True,
     ),
     Tool(
         reporting(get_vistaar_scheme_info),
+        prepare=prepare_text_selector_tool,
         takes_ctx=False,
         docstring_format='auto',
         require_parameter_descriptions=True,
