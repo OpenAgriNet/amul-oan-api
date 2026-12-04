@@ -236,7 +236,6 @@ def _append_farmer_markdown(lines: list[str], farmer: FarmerModel, index: int) -
     lines.append(f"## Farmer {index}")
     profile_fields = [
         ("Farmer name", farmer.display_farmer_name),
-        ("Mobile number", farmer.mobile_number),
         ("Farmer code", farmer.farmer_code),
         ("Society name", farmer.display_society_name),
         ("Society code", farmer.society_code),
@@ -391,11 +390,11 @@ class FarmerContextBundle:
     found: bool = False
 
 
-def _not_found_context(mobile: str) -> FarmerContextBundle:
+def _not_found_context() -> FarmerContextBundle:
     return FarmerContextBundle(
         markdown=(
             "# Farmer Context\n\n"
-            f"No farmer information found for mobile number `{mobile}`."
+            "No farmer information found for the signed-in mobile number."
         ),
     )
 
@@ -437,17 +436,18 @@ async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) ->
 
     if not farmers:
         lookups.found = False
-        return _not_found_context(mobile)
+        return _not_found_context()
 
     farmer_unions = _collect_farmer_unions(farmers)
     farmer_location = _collect_farmer_location(farmers)
 
+    # The mobile number itself stays out of this markdown: it becomes the prompt,
+    # which is stored with the turn's trace, and the tools read it from the session.
     lines = [
         "# Farmer Context",
         "",
         "This context is built from farmer records fetched by mobile number and animal records fetched by each farmer tag number.",
         "",
-        f"- **Requested mobile number:** `{mobile}`",
         f"- **Matched farmer records:** {len(farmers)}",
     ]
     header_end = len(lines)
@@ -765,7 +765,6 @@ def _append_cvcc_health_markdown(
         ("Pregnancy stage", data.pregnancy_stage),
         ("Lactation", data.lactation),
         ("Milk yield", data.milk_yield),
-        ("Farmer mobile number", data.farmer_mobile_number),
         ("Farmer id", data.farmer_id),
         ("Collar belt", data.collar_belt),
         ("Treatments", _format_cvcc_treatments(data.treatment)),

@@ -225,6 +225,14 @@ def test_runtime_context_does_not_promise_farmer_tools_when_unresolved():
     assert "- Farmer-data tools are not available for this turn." in message
 
 
+def test_runtime_context_says_a_mobile_is_known_without_the_number():
+    """#408: this message is stored with the trace; the tools read the number from deps."""
+    deps = _deps(fi.FOUND, [_REAL_ACCOUNT])
+    message = _runtime_context_message(deps)
+    assert "- Normalized mobile available: yes" in message
+    assert deps.mobile not in message
+
+
 # ── Backstops ───────────────────────────────────────────────────────────────
 # These run below the gate. They exist so a tool reached by another path still
 # cannot forward an invented code to the partner API.
