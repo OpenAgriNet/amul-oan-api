@@ -270,11 +270,11 @@ class SearchLocation:
     """
 
     location: DistrictLocation
-    source: str  # "explicit" | "session" | "farmer" | "default"
+    source: str  # "explicit" | "session" | "farmer" | "unmapped" | "default"
 
     @property
     def assumed(self) -> bool:
-        return self.source == "default"
+        return self.source in ("unmapped", "default")
 
 
 def _deps(ctx: Optional[RunContext[FarmerContext]]) -> Optional[FarmerContext]:
@@ -334,6 +334,7 @@ async def _resolve_search_location(
         # A district string we cannot map is a table gap worth seeing in logs —
         # it is the silent-fallthrough failure mode the normaliser exists for.
         logger.warning("vistaar: unmapped farmer district=%r, using default", district)
+        return SearchLocation(DEFAULT_LOCATION, "unmapped"), None
 
     return SearchLocation(DEFAULT_LOCATION, "default"), None
 
@@ -346,14 +347,23 @@ def _location_phrase(where: SearchLocation, candidate: Candidate) -> str:
 
 
 def _assumed_location_note(where: SearchLocation) -> str:
-    """Answer-then-invite, for a farmer whose profile carries no district.
+    """Answer-then-invite, for a farmer whose profile has no district we cover.
 
     Deliberately NOT a blocking clarification question. A farmer who asked for
     onion prices should get onion prices; on voice an extra round-trip is
     expensive and a stalled tool call has previously run past the 60 s nginx
     window and dropped the call outright. So: answer, then say plainly whose
     market this is and invite a correction — once, in one sentence.
+
+    A district we have on file but do not cover is not "no district": asking for
+    it would only get the farmer a refusal, so offer the covered area instead.
     """
+    if where.source == "unmapped":
+        return (
+            f"\n\nThese are {where.location.display}-area prices: I do not have market "
+            "coverage for your district yet. I cover districts across Gujarat; name "
+            "one if you want its prices."
+        )
     return (
         f"\n\nThese are {where.location.display}-area prices, used because I do not "
         "have your district on file. Tell me your district and I will use your "
