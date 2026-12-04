@@ -102,6 +102,10 @@ class TelephonyCall:
     #: moment ago, sent again by the provider: that answer, as the caller heard
     #: it, to say again without the agent (app/voice/duplicates.py).
     repeated_answer: Optional[str] = None
+    #: Set when this turn only asks to switch the reply language (a static-token
+    #: voice caller, app/voice/reply_language.py): the acknowledgement, in the new
+    #: language, that is the whole reply. The agent does not run.
+    language_switch_ack: Optional[str] = None
 
 
 @dataclass(frozen=True)

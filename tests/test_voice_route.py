@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 
 from agents.voice import agent as voice_agents
-from app.auth.jwt_auth import get_current_user
+from app.auth.jwt_auth import get_voice_user
 from app.config import settings
 from app.llm_core import runtime
 from app.llm_core.config_model import NamedProfile, PipelineConfig, Provider, Step, StepConfig, Tier
@@ -128,7 +128,7 @@ def world(monkeypatch):
 def _client():
     app = FastAPI()
     app.include_router(voice_router.router)
-    app.dependency_overrides[get_current_user] = lambda: {}
+    app.dependency_overrides[get_voice_user] = lambda: {}
     return TestClient(app)
 
 

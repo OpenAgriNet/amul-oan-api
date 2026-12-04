@@ -408,6 +408,14 @@ class Settings(BaseSettings):
     # Refuse a voice request whose token's phone (or sub) is not the user_id caller.
     # Off: such requests are served and logged (app/routers/voice.py).
     voice_require_caller_match: bool = _get_bool_env("VOICE_REQUIRE_CALLER_MATCH", default=False)
+    # A static bearer token the voice route accepts besides JWTs, for a client that
+    # cannot mint them. Unset: JWTs only. Its requests get the marker contract:
+    # a <lang:CODE> marker first, the reply language read per turn (hi, mr, gu,
+    # en, kn), plain text chunked on whitespace (app/voice/reply_language.py).
+    voice_static_bearer_token: str = os.getenv("VOICE_STATIC_BEARER_TOKEN", "")
+    # The user_id callers the static token may speak for (comma separated); any
+    # other caller is refused, and with none listed the token is refused.
+    voice_static_token_callers: str = os.getenv("VOICE_STATIC_TOKEN_CALLERS", "")
     # Voice's trace (app/voice/trace.py). Same names and defaults as voice-oan-api.
     enable_voice_tracing: bool = _get_bool_env("ENABLE_VOICE_TRACING", default=True)
     voice_trace_log_summary: bool = _get_bool_env("VOICE_TRACE_LOG_SUMMARY", default=True)
