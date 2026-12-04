@@ -346,11 +346,12 @@ def covered_district_names() -> list[str]:
     return sorted(loc.display for loc in DISTRICTS.values())
 
 
-def unknown_place_message(text: str | None) -> str:
+def unknown_place_message(text: str | None, topic: str = "mandi") -> str:
     """Farmer-facing text for a place we cannot resolve.
 
     Names the closest covered districts rather than dumping all 34, and never
-    implies that some other location's prices were used instead.
+    implies that some other location's prices were used instead. `topic` is
+    "mandi" or "weather": a weather question is not told about markets.
     """
     asked = (text or "").strip() or "that location"
     key = normalize_place(text)
@@ -369,4 +370,5 @@ def unknown_place_message(text: str | None) -> str:
         hint = "I cover districts across Gujarat, for example " + ", ".join(
             ["Anand", "Banaskantha", "Kutch", "Rajkot", "Mehsana", "Junagadh"]
         ) + "."
-    return f"I do not have market coverage for '{asked}'. {hint}"
+    coverage = "weather" if topic == "weather" else "market"
+    return f"I do not have {coverage} coverage for '{asked}'. {hint}"

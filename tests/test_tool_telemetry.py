@@ -234,7 +234,7 @@ def test_a_scheme_code_that_matches_nothing_is_no_result(span):
 def test_the_weather_tool_tells_a_failed_leg_from_an_empty_forecast(span, monkeypatch, outcome, recorded):
     where = SimpleNamespace(location=SimpleNamespace(key="anand", display="Anand"), assumed=False, source="farmer")
 
-    async def _resolve(ctx, location):
+    async def _resolve(ctx, location, topic="mandi"):
         return where, None
 
     async def _search(build, where_):

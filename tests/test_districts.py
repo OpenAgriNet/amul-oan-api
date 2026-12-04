@@ -196,6 +196,11 @@ class TestUnknownPlaceMessage:
         # It must offer something, or the farmer has nowhere to go next.
         assert "Anand" in message or "Did you mean" in message
 
+    def test_a_weather_refusal_talks_about_weather_not_markets(self):
+        message = unknown_place_message("Timbuktu", "weather")
+        assert "do not have weather coverage for 'Timbuktu'" in message
+        assert "market" not in message
+
     def test_a_near_miss_suggests_the_right_district(self):
         assert "Junagadh" in unknown_place_message("Junagad")
 

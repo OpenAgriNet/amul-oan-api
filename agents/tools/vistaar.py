@@ -283,13 +283,15 @@ def _deps(ctx: Optional[RunContext[FarmerContext]]) -> Optional[FarmerContext]:
 
 
 async def _resolve_search_location(
-    ctx: Optional[RunContext[FarmerContext]], location: Optional[str]
+    ctx: Optional[RunContext[FarmerContext]],
+    location: Optional[str],
+    topic: Literal["mandi", "weather"] = "mandi",
 ) -> tuple[Optional[SearchLocation], Optional[str]]:
     """Resolve where to search, most specific first.
 
     Order: explicit argument → sticky session override → the farmer's own
     district → the Anand default. Returns `(resolved, refusal)`; exactly one is
-    non-None.
+    non-None. `topic` only sets the refusal's wording.
 
     Two rules that look like details and are not:
 
@@ -311,7 +313,7 @@ async def _resolve_search_location(
         resolved = resolve_place(asked)
         if resolved is None:
             logger.info("vistaar location unresolved asked=%r", asked)
-            return None, unknown_place_message(asked)
+            return None, unknown_place_message(asked, topic)
         # Sticky: the next turn is usually about the same place ("and cotton?").
         if ui is not None:
             ui.location = dict(key=resolved.key, expires=time.time() + settings.mandi_location_ttl_s)
@@ -346,7 +348,9 @@ def _location_phrase(where: SearchLocation, candidate: Candidate) -> str:
     return f"{candidate.town}, {where.location.display}"
 
 
-def _assumed_location_note(where: SearchLocation) -> str:
+def _assumed_location_note(
+    where: SearchLocation, topic: Literal["mandi", "weather"] = "mandi"
+) -> str:
     """Answer-then-invite, for a farmer whose profile has no district we cover.
 
     Deliberately NOT a blocking clarification question. A farmer who asked for
@@ -357,17 +361,26 @@ def _assumed_location_note(where: SearchLocation) -> str:
 
     A district we have on file but do not cover is not "no district": asking for
     it would only get the farmer a refusal, so offer the covered area instead.
+
+    The wording follows the tool: a weather answer is a forecast, not prices.
     """
+    place = where.location.display
+    if topic == "weather":
+        lead, coverage, theirs, local = (
+            f"This is the {place}-area forecast", "weather", "its forecast", "your local forecast",
+        )
+    else:
+        lead, coverage, theirs, local = (
+            f"These are {place}-area prices", "market", "its prices", "your local market",
+        )
     if where.source == "unmapped":
         return (
-            f"\n\nThese are {where.location.display}-area prices: I do not have market "
-            "coverage for your district yet. I cover districts across Gujarat; name "
-            "one if you want its prices."
+            f"\n\n{lead}: I do not have {coverage} coverage for your district yet. "
+            f"I cover districts across Gujarat; name one if you want {theirs}."
         )
     return (
-        f"\n\nThese are {where.location.display}-area prices, used because I do not "
-        "have your district on file. Tell me your district and I will use your "
-        "local market next time."
+        f"\n\n{lead}, used because I do not have your district on file. "
+        f"Tell me your district and I will use {local} next time."
     )
 
 
@@ -568,7 +581,7 @@ async def get_vistaar_weather(
             named, e.g. "Junagadh", "Bhuj", "Banaskantha". Omit it to use the
             farmer's own district. Pass a place NAME only — never coordinates.
     """
-    where, refusal = await _resolve_search_location(ctx, location)
+    where, refusal = await _resolve_search_location(ctx, location, topic="weather")
     if refusal is not None:
         report_tool("no_result", "place not covered")
         return refusal
@@ -591,7 +604,7 @@ async def get_vistaar_weather(
         return f"No weather forecast was returned for {_location_phrase(where, used)}."
     header = f"Weather forecast for {_location_phrase(where, used)}:\n"
     body = header + _format_items(items)
-    return body + (_assumed_location_note(where) if where.assumed else "")
+    return body + (_assumed_location_note(where, "weather") if where.assumed else "")
 
 
 async def fetch_mandi_items(commodity_name: str, where: SearchLocation, from_date: str, to_date: str) -> tuple[list[dict], Candidate]:

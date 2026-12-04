@@ -517,14 +517,26 @@ class TestWeather:
     @pytest.mark.asyncio
     async def test_weather_refuses_an_uncovered_place(self, bpp, fake_cache):
         out = await vistaar.get_vistaar_weather(ctx(district="anand"), "Timbuktu")
-        assert "do not have market coverage" in out
+        assert "do not have weather coverage" in out
+        assert "market" not in out
         assert bpp.searches == []
 
     @pytest.mark.asyncio
     async def test_weather_says_whose_area_it_assumed(self, bpp, fake_cache):
         out = await vistaar.get_vistaar_weather(ctx(district=None))
-        assert "Anand" in out
+        assert "Anand-area forecast" in out
         assert "do not have your district on file" in out
+        assert "prices" not in out
+
+    @pytest.mark.asyncio
+    async def test_weather_for_a_district_we_do_not_cover_says_forecast(self, bpp, fake_cache):
+        # Review of #382: a Pune farmer got Anand's forecast labelled as prices.
+        out = await vistaar.get_vistaar_weather(ctx(district="pune"))
+        assert "Weather forecast for Anand" in out
+        assert "Anand-area forecast" in out
+        assert "do not have weather coverage for your district" in out
+        assert "prices" not in out
+        assert "market" not in out
 
 
 # ── Tool registration ────────────────────────────────────────────────────────
