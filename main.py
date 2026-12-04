@@ -172,9 +172,11 @@ if settings.voice_route_enabled:
     app.include_router(voice.router, prefix=settings.api_prefix)
 
 if settings.test_cases_route_enabled:
-    from app.routers import test_cases
+    from app.routers import evals, test_cases
 
     app.include_router(test_cases.router, prefix=settings.api_prefix)
+    # Run results for the same screen, read-only.
+    app.include_router(evals.router, prefix=settings.api_prefix)
 
 if debug_view.active():
     # Dev and previews only (DEBUG_VIEW_ENABLED with ENVIRONMENT=development).

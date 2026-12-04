@@ -219,14 +219,21 @@ def _model() -> str:
     return (os.environ.get("SCENARIO_GEMMA_MODEL") or "gemma-4-31b-it").removeprefix("openai/")
 
 
-async def _complete(prompt: str) -> Any:
+async def _complete(prompt: str, role: str = "user", json_mode: bool = True, max_tokens: Optional[int] = None) -> Any:
+    """Gemma's reply to one prompt, at temperature 0. The run judges (services/evals.py) send
+    theirs as a system message without JSON mode, with 512 tokens, as the weekly run does."""
     url = os.environ["SCENARIO_GEMMA_BASE_URL"].rstrip("/") + "/chat/completions"
-    body = {"model": _model(), "temperature": 0, "messages": [{"role": "user", "content": prompt}]}
+    body = {"model": _model(), "temperature": 0, "messages": [{"role": role, "content": prompt}]}
+    if max_tokens:
+        body["max_tokens"] = max_tokens
     headers = {"Authorization": f"Bearer {os.environ['LITELLM_API_KEY']}"}
     async with httpx.AsyncClient(timeout=120) as http:
-        reply = await http.post(url, json={**body, "response_format": {"type": "json_object"}}, headers=headers)
-        if reply.status_code == 400:  # the proxy may refuse JSON mode
+        if not json_mode:
             reply = await http.post(url, json=body, headers=headers)
+        else:
+            reply = await http.post(url, json={**body, "response_format": {"type": "json_object"}}, headers=headers)
+            if reply.status_code == 400:  # the proxy may refuse JSON mode
+                reply = await http.post(url, json=body, headers=headers)
         reply.raise_for_status()
         return reply.json()["choices"][0]["message"]["content"]
 
