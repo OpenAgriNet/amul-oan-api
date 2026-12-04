@@ -65,6 +65,7 @@ class FakeLangfuse:
         }
         self.edited = {}
         self.versions_unreadable = False
+        self.left_out = set()  # cases Langfuse's copy at a version doesn't have
         self.run_items = [NS(dataset_item_id=CASE_ID, trace_id="t2", created_at=at(30)),
                           NS(dataset_item_id=GONE_ID, trace_id="g1", created_at=at(31))]
         self.async_api = NS(
@@ -97,7 +98,7 @@ class FakeLangfuse:
             raise RuntimeError("Langfuse could not read the dataset at that version")
         # An item edited later (self.edited: id -> (when, item)) shows its edit from then on.
         return paged([self.edited[i][1] if i in self.edited and version >= self.edited[i][0] else item
-                      for i, item in self.items.items()])
+                      for i, item in self.items.items() if i not in self.left_out])
 
     async def get_trace(self, trace_id, fields=None):
         return self.traces[trace_id]
@@ -177,6 +178,16 @@ def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client, edited_at):
     langfuse.versions_unreadable = True
     assert client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").status_code == 503
     assert client.get(f"/api/evals/runs/{RUN}/").status_code == 503
+    # Nor when its copy from then lacks the case: today's, edited since, doesn't stand in.
+    langfuse.versions_unreadable = False
+    langfuse.left_out.add(CASE_ID)
+    assert client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").status_code == 503
+    assert client.get(f"/api/evals/runs/{RUN}/").status_code == 503
+    # Today's copy stands in when it hasn't changed since the run.
+    langfuse.edited.clear()
+    got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
+    assert [(t["question"], t["reference"]) for t in got["turns"]] == [("Q1", "R1"), ("Q2", "R2")]
+    assert client.get(f"/api/evals/runs/{RUN}/").status_code == 200
 
 
 def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(client, monkeypatch):
