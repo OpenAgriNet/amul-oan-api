@@ -82,6 +82,20 @@ def test_weather_without_a_district_says_the_location_was_assumed():
 
     assert "Anand" in out
     assert "do not have your district on file" in out
+    assert "prices" not in out
+
+
+def test_weather_for_an_uncovered_district_says_forecast_not_prices():
+    async def fake_search(intent):
+        return [_WEATHER_ITEM]
+
+    with patch.object(chat_vistaar, "_vistaar_search", fake_search):
+        out = asyncio.run(voice_vistaar.get_vistaar_weather(_Ctx(_voice_deps("pune"))))
+
+    assert "Anand-area forecast" in out
+    assert "do not have weather coverage for your district" in out
+    assert "prices" not in out
+    assert "market" not in out
 
 
 def test_a_stalled_weather_call_is_cut_off_and_says_unavailable(monkeypatch):

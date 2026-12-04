@@ -17,8 +17,8 @@ Three things about this table are load-bearing:
    A single HQ does not cover a large district under a ~50 km catchment. Measured
    haversines: from Bhuj, Kutch leaves Bhachau at 69 km, Naliya 86, **Rapar 106**
    — most of Sarhad union's geography, including its largest city. From Deesa,
-   Banaskantha leaves Tharad at 58 km and Vav at 69 — the north-Banaskantha milk
-   heartland, in Amul's *largest* union. The caller walks the list on zero rows
+   Tharad is 58 km and Vav 69 — the Banas union's northern milk belt, now the
+   Vav-Tharad district. The caller walks the list on zero rows
    (see `agents/tools/vistaar.py`), which costs ~2.2 s on the failure path only
    and doubles as drift protection if a stored coordinate goes bad upstream.
 
@@ -102,7 +102,7 @@ def _d(key: str, display: str, *candidates: Candidate) -> tuple[str, DistrictLoc
 
 
 # ── The table ────────────────────────────────────────────────────────────────
-# All 33 Gujarat districts. The earlier 28-district draft omitted Narmada, Tapi,
+# All 34 Gujarat districts. The earlier 28-district draft omitted Narmada, Tapi,
 # Dang, Chhota Udaipur and Devbhoomi Dwarka — which is precisely where the
 # Dudhdhara, Sumul and Vasudhara farmers are, i.e. the ones a missing row would
 # strand 55–67 km from any anchor.
@@ -121,7 +121,9 @@ DISTRICTS: dict[str, DistrictLocation] = dict(
         # Banaskantha leads with Deesa, not the administrative HQ Palanpur:
         # The repeat-2 five-commodity sweep kept Deesa and Palanpur tied on all
         # four grains; Deesa remained the better Onion anchor. Tharad returned
-        # its own Wheat/Bajra market and covers the north-Banaskantha milk belt.
+        # its own Wheat/Bajra market and covers the northern milk belt. It is in
+        # Vav-Tharad now, and stays here for farmer records that still say
+        # Banaskantha for that area.
         _d("banaskantha", "Banaskantha",
            Candidate("Deesa", 24.260, 72.180, verified=True),
            Candidate("Palanpur", 24.171, 72.437, verified=True),
@@ -200,6 +202,12 @@ DISTRICTS: dict[str, DistrictLocation] = dict(
         _d("valsad", "Valsad",
            Candidate("Valsad", 20.432, 73.141, verified=True),
            Candidate("Vapi", 20.372, 72.917, verified=True)),
+        # Split out of Banaskantha in 2025, with Tharad as its HQ. Farmer records
+        # say "vav-tharad": 215 mandi and weather lookups fell back to Anand in
+        # 3.5 days of Dec 2026 prod logs. Tharad is the only candidate: Deesa, the
+        # next verified point, is in Banaskantha and would be named as Vav-Tharad.
+        _d("vavtharad", "Vav-Tharad",
+           Candidate("Tharad", 24.387, 71.625, verified=True)),
     ]
 )
 
@@ -250,8 +258,11 @@ _TOWN_ALIASES: dict[str, str] = {
     "nakhatrana": "kutch", "mundra": "kutch", "bhuj": "kutch", "bhachau": "kutch",
     "rapar": "kutch",
     "palanpur": "banaskantha", "deesa": "banaskantha", "disa": "banaskantha",
-    "tharad": "banaskantha", "vav": "banaskantha", "dhanera": "banaskantha",
-    "danta": "banaskantha",
+    "dhanera": "banaskantha", "danta": "banaskantha",
+    # Vav-Tharad's eight talukas, as notified in Sep 2025.
+    "tharad": "vavtharad", "vav": "vavtharad", "suigam": "vavtharad",
+    "bhabhar": "vavtharad", "deodar": "vavtharad", "lakhani": "vavtharad",
+    "rah": "vavtharad", "dharnidhar": "vavtharad",
     "siddhpur": "patan", "radhanpur": "patan", "chanasma": "patan",
     "unjha": "mehsana", "visnagar": "mehsana", "kadi": "mehsana", "vijapur": "mehsana",
     "kalol": "gandhinagar", "mansa": "gandhinagar", "dehgam": "gandhinagar",
@@ -335,11 +346,12 @@ def covered_district_names() -> list[str]:
     return sorted(loc.display for loc in DISTRICTS.values())
 
 
-def unknown_place_message(text: str | None) -> str:
+def unknown_place_message(text: str | None, topic: str = "mandi") -> str:
     """Farmer-facing text for a place we cannot resolve.
 
-    Names the closest covered districts rather than dumping all 33, and never
-    implies that some other location's prices were used instead.
+    Names the closest covered districts rather than dumping all 34, and never
+    implies that some other location's prices were used instead. `topic` is
+    "mandi" or "weather": a weather question is not told about markets.
     """
     asked = (text or "").strip() or "that location"
     key = normalize_place(text)
@@ -358,4 +370,5 @@ def unknown_place_message(text: str | None) -> str:
         hint = "I cover districts across Gujarat, for example " + ", ".join(
             ["Anand", "Banaskantha", "Kutch", "Rajkot", "Mehsana", "Junagadh"]
         ) + "."
-    return f"I do not have market coverage for '{asked}'. {hint}"
+    coverage = "weather" if topic == "weather" else "market"
+    return f"I do not have {coverage} coverage for '{asked}'. {hint}"

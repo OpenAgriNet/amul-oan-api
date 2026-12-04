@@ -44,14 +44,14 @@ ALL_GUJARAT_DISTRICTS = {
     "gandhinagar", "girsomnath", "jamnagar", "junagadh", "kheda", "kutch",
     "mahisagar", "mehsana", "morbi", "narmada", "navsari", "panchmahal",
     "patan", "porbandar", "rajkot", "sabarkantha", "surat", "surendranagar",
-    "tapi", "vadodara", "valsad",
+    "tapi", "vadodara", "valsad", "vavtharad",
 }
 
 
 class TestCoverage:
-    def test_all_thirty_three_gujarat_districts_are_present(self):
+    def test_all_thirty_four_gujarat_districts_are_present(self):
         assert set(DISTRICTS) == ALL_GUJARAT_DISTRICTS
-        assert len(DISTRICTS) == 33
+        assert len(DISTRICTS) == 34
 
     def test_the_five_late_added_districts_are_there(self):
         # Narmada, Tapi and Dang are Dudhdhara / Sumul / Vasudhara country; a
@@ -114,7 +114,8 @@ class TestVerificationHonesty:
         runs; all-zero Dwarka and Rapar were removed as latency-only fallbacks.
         """
         candidates = [c for loc in DISTRICTS.values() for c in loc.candidates]
-        assert len(candidates) == 52
+        # Tharad is both Vav-Tharad's point and Banaskantha's last fallback.
+        assert len({(c.town, c.lat, c.lon) for c in candidates}) == 52
         assert all(c.verified for c in candidates)
         assert {c.town for c in candidates}.isdisjoint({"Dwarka", "Rapar"})
 
@@ -143,6 +144,9 @@ class TestNormalisation:
             ("baroda", "vadodara"),
             ("kaira", "kheda"),
             ("gir somnath", "girsomnath"),
+            # How farmer records spell the district split out of Banaskantha.
+            ("vav-tharad", "vavtharad"),
+            ("Vav Tharad", "vavtharad"),
         ],
     )
     def test_known_spelling_variants_resolve(self, raw, expected):
@@ -158,6 +162,9 @@ class TestNormalisation:
             ("Vapi", "valsad"),
             ("Khambhat", "anand"),
             ("Rajpipla", "narmada"),
+            ("Tharad", "vavtharad"),
+            ("Suigam", "vavtharad"),
+            ("Dhanera", "banaskantha"),
         ]:
             resolved = resolve_place(town)
             assert resolved is not None and resolved.key == district, town
@@ -189,6 +196,11 @@ class TestUnknownPlaceMessage:
         # It must offer something, or the farmer has nowhere to go next.
         assert "Anand" in message or "Did you mean" in message
 
+    def test_a_weather_refusal_talks_about_weather_not_markets(self):
+        message = unknown_place_message("Timbuktu", "weather")
+        assert "do not have weather coverage for 'Timbuktu'" in message
+        assert "market" not in message
+
     def test_a_near_miss_suggests_the_right_district(self):
         assert "Junagadh" in unknown_place_message("Junagad")
 
@@ -199,6 +211,6 @@ class TestUnknownPlaceMessage:
 
     def test_covered_district_names_are_human_readable(self):
         names = covered_district_names()
-        assert len(names) == 33
+        assert len(names) == 34
         assert "Banaskantha" in names and "Gir Somnath" in names
         assert names == sorted(names)

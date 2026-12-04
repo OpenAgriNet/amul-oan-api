@@ -275,11 +275,23 @@ class TestProfileDistrict:
 
     @pytest.mark.asyncio
     async def test_an_unmapped_district_string_degrades_to_the_default(self, bpp, fake_cache):
-        # A district we cannot map must behave like no district: answer, and say
-        # so. Silently pretending it is theirs is the thing we are removing.
+        # A district we cannot map: answer, and say so. Silently pretending it is
+        # theirs is the thing we are removing. It is on file, though, and naming it
+        # again would only be refused, so the note says we do not cover it (#382).
         out = await vistaar.get_vistaar_mandi_prices(ctx(district="nowhere-land"), "Onion")
         assert "Anand APMC" in out
-        assert "do not have your district on file" in out
+        assert "Anand-area prices" in out
+        assert "do not have market coverage for your district" in out
+        assert "do not have your district on file" not in out
+        assert "Tell me your district" not in out
+
+    @pytest.mark.asyncio
+    async def test_a_vav_tharad_farmer_gets_tharad_not_anand(self, bpp, fake_cache):
+        # The farmer records' own spelling; it used to fall back to Anand (#382).
+        out = await vistaar.get_vistaar_mandi_prices(ctx(district="vav-tharad"), "Wheat")
+        lat, lon, _, _ = bpp.searches[0]
+        assert (round(lat, 3), round(lon, 3)) == (24.387, 71.625)
+        assert "Anand-area prices" not in out
 
     @pytest.mark.asyncio
     async def test_it_does_not_block_with_a_clarifying_question(self, bpp, fake_cache):
@@ -505,14 +517,26 @@ class TestWeather:
     @pytest.mark.asyncio
     async def test_weather_refuses_an_uncovered_place(self, bpp, fake_cache):
         out = await vistaar.get_vistaar_weather(ctx(district="anand"), "Timbuktu")
-        assert "do not have market coverage" in out
+        assert "do not have weather coverage" in out
+        assert "market" not in out
         assert bpp.searches == []
 
     @pytest.mark.asyncio
     async def test_weather_says_whose_area_it_assumed(self, bpp, fake_cache):
         out = await vistaar.get_vistaar_weather(ctx(district=None))
-        assert "Anand" in out
+        assert "Anand-area forecast" in out
         assert "do not have your district on file" in out
+        assert "prices" not in out
+
+    @pytest.mark.asyncio
+    async def test_weather_for_a_district_we_do_not_cover_says_forecast(self, bpp, fake_cache):
+        # Review of #382: a Pune farmer got Anand's forecast labelled as prices.
+        out = await vistaar.get_vistaar_weather(ctx(district="pune"))
+        assert "Weather forecast for Anand" in out
+        assert "Anand-area forecast" in out
+        assert "do not have weather coverage for your district" in out
+        assert "prices" not in out
+        assert "market" not in out
 
 
 # ── Tool registration ────────────────────────────────────────────────────────
