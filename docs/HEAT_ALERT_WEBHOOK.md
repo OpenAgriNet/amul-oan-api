@@ -16,23 +16,25 @@ Auth:
 
 Request body uses the partner's wire keys (including spaces/casing), for example:
 `alertID`, `deviceid`, `tag no`, `Pashuaadhar No`, `AI Window start_time`.
-`farmer_contact`, `Pashuaadhar No`, `tag no`, and `booking_url` must be non-empty
-because they are sent to the single-farmer Sarlaben WhatsApp API. A missing value
-returns `422` before the event is stored.
+`Pashuaadhar No`, `tag no`, and `booking_url` must be non-empty because they are
+sent to the single-farmer Sarlaben WhatsApp API. A missing value returns `422`
+before the event is stored. `farmer_contact` is required and stored, but no one is
+messaged or called on it.
 
-For each newly stored alert, the service calls
+The farmer is reached only on the mobile Amul Pashudhan registers for the animal:
+`GET <AMULPASHUDHAN_BASE_URL>/GetFarmerMobileByTagNo?tagNo=<Pashuaadhar No>`
+(bearer `PASHUGPT_TOKEN`), field `farmerMobileNo`, kept in `farmer_mobile`. For
+each newly stored alert, the service looks it up and, when found, calls
 `POST <SARLABEN_WHATSAPP_BASE_URL>/api/whatsapp/heat-alert` with this mapping:
-- `farmer_contact` → `mobile`
+- looked-up mobile → `mobile`
 - `Pashuaadhar No` → `animalNo`
 - `tag no` → `tagNo`
 - `booking_url` → `bookingLink`
 
 The database idempotency key (`alertID`, `farmer_contact`) also prevents a webhook
-retry from sending the same WhatsApp message twice. The webhook returns `503` when
-the WhatsApp API key is missing and `502` when the provider does not accept the
-message; in either case the new database row is rolled back so a retry can try again.
-The send happens before the commit, so if the commit itself fails after a successful
-send, the partner gets `500` and its retry sends a second message.
+retry from sending the same WhatsApp message twice. The row is stored and its call
+scheduled before the lookup and the send; a failed lookup or send is logged and the
+webhook still returns `202`. No mobile found means no WhatsApp.
 
 The internal `called` and `call_booked` status columns both default to `false`.
 They are managed by application actions and are not accepted from webhook payloads.
@@ -48,12 +50,15 @@ with the animal and tag numbers), `animal_no`, `tag_no`, `alert_id`.
 Before dialling, the row is claimed by setting `called=true` in one statement that
 also checks `call_booked=false` and that the AI window has not ended, so a second
 replica or a restart cannot ring the same farmer twice. Calls due between 22:00 and
-06:00 IST move to 06:00. Then two checks, each recorded in `call_error` when it
+06:00 IST move to 06:00. With no `farmer_mobile` from ingest, the mobile is looked
+up again: none registered stops the call (`mobile_not_found`); no answer (timeout,
+5xx, auth) releases the claim (`mobile_lookup_failed`) and the call is tried again
+2 to 4 minutes later while the AI window is open. Then two checks, each recorded in `call_error` when it
 stops the call: `HEAT_ALERT_CALL_ONLY_NUMBERS` (test phase: when set, only those
-numbers are rung, `not_in_only_numbers`) and Amul Pashudhan's `GetFarmerTicketSummary`
+looked-up mobiles are rung, `not_in_only_numbers`) and Amul Pashudhan's `GetFarmerTicketSummary`
 for the alert's account (`pending_ticket`). The account is the alert's union, society
 and farmer code; when the partner omits the union code it is taken from the farmer
-cache entry for that phone that matches the other two. A ticket lookup that fails
+cache entry for the looked-up mobile that matches the other two. A ticket lookup that fails
 does not stop the call.
 
 The provider's call id lands in `outbound_call_uuid`. A refused call (4xx) releases
@@ -64,7 +69,7 @@ due time and `called=false` is rescheduled.
 When the farmer answers, Raya sends the voice turn with `session_id` equal to the
 call UUID it returned on `POST /api/call`, `call_type=outbound` and the phone as
 `+91…` (seen 2026-10-26). The voice adapter matches the session id to
-`outbound_call_uuid`, or failing that the phone to a call placed in the last three
+`outbound_call_uuid`, or failing that the phone to the `farmer_mobile` of a call placed in the last three
 hours, keeps the match on the session in Redis, skips the
 milk-readout consent gate, and tells the agent which animal and account the call
 is about so a "yes" runs the AI booking for it. A booking made on that session
@@ -97,7 +102,7 @@ Env reference: the heat-alert block in `example.env`.
 1. Create a dedicated Postgres DB/user for webhook storage.
 2. Apply the schema migration before deploying the matching application code:
    - fresh database: `psql "$WEBHOOK_DSN" -f migrations/webhook/001_init.sql`
-   - existing database: apply `migrations/webhook/003_booking_url.sql`, `migrations/webhook/004_call_flags.sql`, then `migrations/webhook/005_outbound_call.sql`
+   - existing database: apply `migrations/webhook/003_booking_url.sql`, `migrations/webhook/004_call_flags.sql`, `migrations/webhook/005_outbound_call.sql`, then `migrations/webhook/006_farmer_mobile.sql`
 3. Set runtime env on this service:
    - `WEBHOOK_SHARED_TOKEN`
    - `WEBHOOK_DB_URL` (`postgresql+asyncpg://...`)
@@ -112,8 +117,8 @@ Env reference: the heat-alert block in `example.env`.
    SMOKE_ALERT_ID="smoke-booking-url-$(date +%s)"
    SMOKE_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')"
    SMOKE_RESPONSE_FILE="$(mktemp)"
-   : "${SMOKE_FARMER_MOBILE:?set a safe test WhatsApp recipient}"
-   : "${SMOKE_ANIMAL_NO:?set a test animal number}"
+   : "${SMOKE_FARMER_MOBILE:?stored only, not messaged}"
+   : "${SMOKE_ANIMAL_NO:?a test animal whose registered mobile is a safe WhatsApp recipient}"
    : "${SMOKE_TAG_NO:?set a test tag number}"
    : "${SMOKE_BOOKING_URL:?set a test booking URL}"
 
