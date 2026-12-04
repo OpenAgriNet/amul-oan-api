@@ -191,13 +191,20 @@ async def receive_heat_alert(payload: HeatAlertWebhookRequest) -> HeatAlertWebho
         ) from exc
 
     # The alert is stored and its call scheduled before WhatsApp is tried, so a
-    # WhatsApp outage never costs the farmer the call. No looked-up mobile, no WhatsApp.
+    # WhatsApp outage never costs the farmer the call. No looked-up mobile, no WhatsApp;
+    # HEAT_ALERT_CALL_ONLY_NUMBERS, when set, holds for the WhatsApp as for the call.
     mobile = (
         await heat_alert_call.store_farmer_mobile(record_id, payload.pashuaadhar_no)
         if inserted_row is not None
         else None
     )
-    if mobile:
+    if mobile and not heat_alert_call.allowed(mobile):
+        logger.info(
+            "Heat alert WhatsApp not sent id=%s alert_id=%s reason=not_in_only_numbers",
+            record_id,
+            payload.alert_id,
+        )
+    elif mobile:
         try:
             message_uuid = await send_heat_alert_to_farmer(
                 mobile=mobile,
