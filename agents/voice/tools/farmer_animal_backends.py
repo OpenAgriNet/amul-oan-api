@@ -137,10 +137,9 @@ async def get_farmer_bonus_amount_api(
                 _record_api_trace(observation, response, provider="amulpashudhan", url=api_url)
                 response.raise_for_status()
                 _logger.info(
-                    "[GetFarmerBonusAmount(%s,%s,%s)] :: Response successfully received.",
+                    "[GetFarmerBonusAmount(%s,%s)] :: Response successfully received.",
                     request.union_code,
                     request.society_code,
-                    request.farmer_code,
                 )
         response_json = response.json()
         # Doc: success body is a plain JSON array — not an APIStatusCode envelope.
@@ -155,51 +154,46 @@ async def get_farmer_bonus_amount_api(
         # Business messages from the API doc (validation / AMCS-only / not found).
         if "Bonus amount not supported" in body:
             _logger.warning(
-                "[GetFarmerBonusAmount(%s,%s,%s)] :: Union data source not supported "
+                "[GetFarmerBonusAmount(%s,%s)] :: Union data source not supported "
                 "(status=%s): %s",
                 request.union_code,
                 request.society_code,
-                request.farmer_code,
                 e.response.status_code,
-                body,
+                body[:200],
             )
         elif "Farmer bonus data not found" in body:
             # No records for this account — treat as successful empty result so the
             # tool can show "no bonus records" instead of a temporary failure.
             _logger.info(
-                "[GetFarmerBonusAmount(%s,%s,%s)] :: No bonus data (status=%s): %s",
+                "[GetFarmerBonusAmount(%s,%s)] :: No bonus data (status=%s): %s",
                 request.union_code,
                 request.society_code,
-                request.farmer_code,
                 e.response.status_code,
-                body,
+                body[:200],
             )
             return []
         else:
             _logger.error(
-                "[GetFarmerBonusAmount(%s,%s,%s)] :: Request failed with status code %s, "
+                "[GetFarmerBonusAmount(%s,%s)] :: Request failed with status code %s, "
                 "and message = %s",
                 request.union_code,
                 request.society_code,
-                request.farmer_code,
                 e.response.status_code,
-                body,
+                body[:200],
             )
     except json.JSONDecodeError as e:
         _logger.error(
-            "[GetFarmerBonusAmount(%s,%s,%s)] :: Response didn't give a valid json, "
+            "[GetFarmerBonusAmount(%s,%s)] :: Response didn't give a valid json, "
             "failed due to decoding error %s",
             request.union_code,
             request.society_code,
-            request.farmer_code,
             str(e),
         )
     except Exception as e:
         _logger.error(
-            "[GetFarmerBonusAmount(%s,%s,%s)] :: Request failed, due to error %s",
+            "[GetFarmerBonusAmount(%s,%s)] :: Request failed, due to error %s",
             request.union_code,
             request.society_code,
-            request.farmer_code,
             str(e),
         )
     return None

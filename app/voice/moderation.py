@@ -5,9 +5,10 @@ Runs an LLM classifier in parallel with query pretranslation to catch
 inputs that are out-of-scope for the Amul dairy helpline — irrelevant,
 offensive, culturally sensitive, or aberrant usage of the helpline.
 
-Fail-open: on timeout, parse error, or any exception we allow the query
-through (label `in_scope`). A flaky moderation call must not drop a
-legitimate farmer call.
+Fail-open: when the moderation tiers are down (timeout, connection, 5xx, 429,
+OOM) we allow the query through (label `in_scope`, ``failed_open``). A flaky
+moderation call must not drop a legitimate farmer call. Only a real reject
+stops a booking. Unparseable output and other errors fail closed.
 
 Brought over from voice-oan-api (``app/services/moderation.py`` at amul-dev
 ``3b19835``). Categories, prompt, parsing, fail directions and timeouts are
@@ -28,6 +29,7 @@ from openai import AsyncOpenAI
 from app.config import settings
 from app.llm_core import runtime
 from app.llm_core.config_model import Step, StepClientKind
+from app.llm_core import outage
 from app.llm_core.execution import ExecutionContext, classify
 from app.services.translation import _get_langfuse
 from helpers.utils import get_logger, get_prompt
@@ -104,20 +106,22 @@ def _moderation_client_and_model(execution: ExecutionContext) -> tuple[AsyncOpen
     VOICE_MODERATION_PROVIDER governs the tier independent of session variant:
     openai -> the managed tier; else -> the OSS (vLLM) tier. The provider label
     is preserved exactly."""
-    variant = "legacy" if _MODERATION_PROVIDER == "openai" else "oss"
-    mt = _moderation_tier(execution, variant)
+    mt = _moderation_tier(execution, _legacy_profile_name())
     return mt.handle, mt.model_name, ("openai" if _MODERATION_PROVIDER == "openai" else "vllm")
 
 
-def _legacy_requested_model(tier: str) -> str:
+def _legacy_profile_name() -> str:
+    return "legacy" if _MODERATION_PROVIDER == "openai" else "oss"
+
+
+def _legacy_requested_model(execution: ExecutionContext) -> Optional[str]:
     """The model the legacy path reports when its client could not be built: the
-    pretranslation model moderation shares, from the same env and defaults as
-    voice-oan-api's translation.py."""
-    if tier == "oss":
-        return os.getenv("OSS_PRETRANSLATION_MODEL", os.getenv("OSS_LLM_MODEL_NAME", "gemma-4-31b-it"))
-    provider = os.getenv("PRETRANSLATION_PROVIDER", os.getenv("LLM_PROVIDER", "openai")).lower()
-    default = os.getenv("LLM_MODEL_NAME", "gemma-4-31b-it") if provider == "vllm" else "gpt-5.1"
-    return os.getenv("PRETRANSLATION_MODEL", os.getenv("OPENAI_PRETRANSLATION_MODEL", default))
+    one _moderation_client_and_model would have called, the moderation tier's model
+    in the pipeline config. None when the config has no such tier."""
+    try:
+        return _moderation_tier(execution, _legacy_profile_name()).model_name
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)
@@ -265,18 +269,24 @@ def _build_messages(
     ]
 
 
+#: Voice moderation's output cap when its tier sets no max_output_tokens.
+MODERATION_MAX_OUTPUT_TOKENS = 200
+
+
 async def _create_moderation_response(
     client: AsyncOpenAI,
     model: str,
     text: str,
     source_lang: str,
     recent_history_text: str = "",
+    *,
+    max_tokens: int = MODERATION_MAX_OUTPUT_TOKENS,
 ):
     return await asyncio.wait_for(
         client.chat.completions.create(
             model=model,
             messages=_build_messages(text, source_lang, recent_history_text),
-            max_completion_tokens=200,
+            max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
         ),
         timeout=pretranslation_timeout_s(),
@@ -301,10 +311,13 @@ async def check_moderation(
 
     With the pipeline's ``fallback_enabled`` (standard path): route by the session
     *variant* (OSS for OSS sessions, managed for legacy) through the OSS->managed
-    fallback chain, and **fail CLOSED** — return an ``unavailable`` reject when no
-    tier produces a trustworthy verdict. Mirrors amul-oan-api moderation. Failing
-    closed only triggers when both OSS and managed fail, so it does not drop calls
-    on a single-provider blip.
+    fallback chain. When the tiers are down (an attempt failed on a timeout,
+    connection error, 5xx, 429, OOM or exhausted budget, and none on bad output)
+    it **fails OPEN**: an ``in_scope`` allow with ``failed_open=True``, so the call goes on,
+    bookings included (logged by FarmerContext.ensure_in_scope). The voice pipeline
+    file's ``moderation_fail_open: false`` makes it fail closed instead (an
+    ``unavailable`` reject). A config with no moderation tier at all, output that
+    does not parse, and any other error still fail closed.
 
     Without it (legacy path): a single global provider
     (``VOICE_MODERATION_PROVIDER``) and **fail OPEN** — today's behaviour, so the
@@ -331,12 +344,16 @@ async def check_moderation(
             execution=execution,
         )
 
-    # Nothing from here on may raise into the caller: voice's background check turns
-    # an exception into no verdict, and no verdict lets the booking tools run. So the
-    # requested tier is resolved inside the fail-closed try below too.
+    # Nothing from here on may raise into the caller: the verdict is what the turn and
+    # the booking tools act on. So the requested tier is resolved inside the try below too.
     requested_kind = requested_provider = requested_model = "unknown"
     attempts: list[dict[str, object]] = []
     actual_tier = actual_provider = actual_model = "unknown"
+    # False until a moderation tier is found: a config with none anywhere is a
+    # deploy error, and stays closed rather than letting every call through.
+    resolved = False
+    # How each attempt failed (app.llm_core.outage), for the fail-open decision.
+    failure_kinds: list[str] = []
 
     async def _run(attempt):
         # Each attempt is the tier the fallback walker picked, used as it is.
@@ -351,7 +368,8 @@ async def check_moderation(
         attempts.append(attempt_info)
         try:
             response = await _create_moderation_response(
-                attempt.handle, attempt.model_name, text, source_lang, recent_history_text
+                attempt.handle, attempt.model_name, text, source_lang, recent_history_text,
+                max_tokens=attempt.max_output_tokens(MODERATION_MAX_OUTPUT_TOKENS),
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict_strict(raw)
@@ -360,10 +378,16 @@ async def check_moderation(
             actual_provider = attempt.provider
             actual_model = attempt.model_name
             return verdict
+        except asyncio.CancelledError:
+            # The walker's tier deadline (it then raises TimeoutError); a hang-up
+            # cancels the whole check instead, and then nothing reads this.
+            failure_kinds.append(outage.OUTAGE)
+            raise
         except Exception as exc:
             attempt_info["status"] = "error"
             attempt_info["error_class"] = type(exc).__name__
             attempt_info["error_reason"] = classify(exc).value
+            failure_kinds.append(outage.failure_kind(exc, managed=attempt.kind == "managed"))
             raise
 
     try:
@@ -378,6 +402,7 @@ async def check_moderation(
             walk = replace(execution, profile_name="managed")
             primary = walk.target(Step.MODERATION, client_kind=StepClientKind.RAW_OPENAI)
         requested_kind, requested_provider, requested_model = primary.kind, primary.provider, primary.model_name
+        resolved = True
         actual_tier, actual_provider, actual_model = requested_kind, requested_provider, requested_model
         verdict = await walk.run_adapter(
             Step.MODERATION, _run, client_kind=StepClientKind.RAW_OPENAI
@@ -395,14 +420,31 @@ async def check_moderation(
             attempts=attempts,
         )
     except Exception as e:
-        logger.error(
-            "Moderation gave no verdict on any tier; failing closed - source_lang=%s error=%s",
-            source_lang,
-            type(e).__name__,
-        )
         fallback_used = len(attempts) > 1 and attempts[0].get("status") == "error"
+        if (
+            resolved
+            and outage.tiers_were_down(failure_kinds)
+            and runtime.surface_setting("voice", "moderation_fail_open", True)
+        ):
+            # The tiers were down (an attempt failed on a timeout, connection, 5xx,
+            # 429, OOM or an exhausted budget, none on bad output): the call goes
+            # on. A booking on it goes on too and is logged (ensure_in_scope); only
+            # a real reject stops one. Attempts that failed only on other errors (a
+            # client that cannot be built, a reply with no choices) are not clearly
+            # an outage, and fail closed.
+            logger.warning(
+                "moderation gave no verdict on any tier; failing open: %s", type(e).__name__,
+                extra={"event": "moderation_failed_open", "step": "moderation", "error_type": type(e).__name__},
+            )
+            verdict = _allow(f"moderation unavailable: {type(e).__name__}", failed_open=True)
+        else:
+            logger.error(
+                "moderation gave no verdict on any tier; failing closed: %s", type(e).__name__,
+                extra={"event": "moderation_failed", "step": "moderation", "error_type": type(e).__name__},
+            )
+            verdict = _block_unavailable(f"moderation unavailable: {type(e).__name__}")
         return _with_telemetry(
-            _block_unavailable(f"moderation unavailable: {type(e).__name__}"),
+            verdict,
             requested_tier=requested_kind,
             requested_provider=requested_provider,
             requested_model=requested_model,
@@ -425,7 +467,7 @@ async def _check_moderation_legacy(
     fails OPEN. Used when the pipeline's ``fallback_enabled`` is false."""
     requested_tier = "oss" if _MODERATION_PROVIDER != "openai" else "managed"
     requested_provider = "vllm" if requested_tier == "oss" else "openai"
-    requested_model = _legacy_requested_model(requested_tier)
+    requested_model = _legacy_requested_model(execution)
     attempts: list[dict[str, object]] = [
         {
             "tier": requested_tier,
@@ -436,6 +478,9 @@ async def _check_moderation_legacy(
     ]
     try:
         client, model, provider = _moderation_client_and_model(execution)
+        max_tokens = _moderation_tier(execution, _legacy_profile_name()).max_output_tokens(
+            MODERATION_MAX_OUTPUT_TOKENS
+        )
         requested_tier = "managed" if provider == "openai" else "oss"
         attempts[0]["tier"] = requested_tier
         requested_provider = provider
@@ -468,6 +513,7 @@ async def _check_moderation_legacy(
                 text,
                 source_lang,
                 recent_history_text,
+                max_tokens=max_tokens,
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict(raw)
@@ -504,6 +550,7 @@ async def _check_moderation_legacy(
                 text,
                 source_lang,
                 recent_history_text,
+                max_tokens=max_tokens,
             )
             raw = (response.choices[0].message.content or "").strip()
             verdict = _parse_verdict(raw)
@@ -528,7 +575,8 @@ async def _check_moderation_legacy(
                 attempts=attempts,
             )
     except asyncio.TimeoutError:
-        logger.error(
+        # Fails open: degraded, the turn goes on.
+        logger.warning(
             "Moderation timed out - source_lang=%s model=%s timeout=%.2fs query_chars=%s",
             source_lang,
             model,
@@ -550,10 +598,10 @@ async def _check_moderation_legacy(
             attempts=attempts,
         )
     except Exception as e:
-        logger.error(
+        logger.warning(
             "Moderation failed - source_lang=%s error=%s query_chars=%s",
             source_lang,
-            e,
+            type(e).__name__,
             len(text),
         )
         attempts[0]["status"] = "error"

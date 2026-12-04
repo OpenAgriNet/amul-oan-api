@@ -194,7 +194,7 @@ def test_technician_summary_still_lists_kaira_technicians():
         aiTechnicians=[_kaira_group()],
     )
     text = _build_ai_technician_summary(envelope)
-    assert "Ramesh Patel" in text
+    assert "name=Ramesh" in text
     assert "ait-1" in text
     assert UNION_BANNED_MESSAGE not in text
     assert "Do not call `create_ai_call`" not in text
@@ -216,7 +216,7 @@ def test_technician_summary_mixed_unions_hides_kutch_keeps_kaira():
     )
     text = _build_ai_technician_summary(envelope)
     _assert_ban_copy(text)
-    assert "Ramesh Patel" in text
+    assert "name=Ramesh" in text
     assert "ait-1" in text
     assert "Kutch Tech" not in text
     assert "ait-kutch" not in text
@@ -239,7 +239,7 @@ def test_technician_summary_without_farmers_keeps_cached_groups():
     """Existing unit tests build envelopes with technician groups and no farmers."""
     envelope = FarmerDataEnvelope(farmers=[], aiTechnicians=[_kaira_group()])
     text = _build_ai_technician_summary(envelope)
-    assert "Ramesh Patel" in text
+    assert "name=Ramesh" in text
     assert UNION_BANNED_MESSAGE not in text
 
 
@@ -259,8 +259,6 @@ def test_technician_summary_all_banned_farmers_drop_every_cached_group():
 
 PROMPTS = (
     "voice_system_translation_pipeline_en.md",
-    "voice_system_translation_pipeline_gpt5_1_en.md",
-    "voice_system_translation_pipeline_gemma4_en.md",
 )
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "assets" / "prompts"
 UNQUALIFIED_TRY_AGAIN = (
@@ -307,10 +305,15 @@ async def _in_scope():
     return True
 
 
+async def _not_superseded():
+    return False
+
+
 def _booking_ctx(session_id="s-ban", unions=None, include_unions=True):
-    deps = SimpleNamespace(session_id=session_id, ensure_in_scope=_in_scope)
+    deps = SimpleNamespace(session_id=session_id, ensure_in_scope=_in_scope, record_voice_booking_attempt=lambda: None)
     if include_unions:
         deps.farmer_unions = unions
+    deps.superseded = _not_superseded
     return SimpleNamespace(deps=deps)
 
 
@@ -393,6 +396,36 @@ def test_moderation_block_runs_before_union_ban(monkeypatch):
     out = asyncio.run(ai_mod.create_ai_call(ctx, "159", "00002", "5058", TECH_ID, SPECIES))
     assert out == "This helpline only handles dairy farming and animal husbandry questions."
     assert calls["n"] == 0
+
+
+@pytest.mark.parametrize("failed_open", [True, False])
+def test_a_failed_open_moderation_still_books_and_a_real_reject_does_not(monkeypatch, failed_open):
+    """Moderation gave no verdict (failed open): the farmer is authenticated and
+    the booking goes on. A real reject verdict still stops it."""
+    from agents.deps import FarmerContext
+    from app.voice.moderation import ModerationVerdict
+
+    calls = {"n": 0, "reserve": 0}
+    _patch_booking(monkeypatch, calls)
+    verdict = (
+        ModerationVerdict(category="in_scope", reason="moderation unavailable", failed_open=True)
+        if failed_open
+        else ModerationVerdict(category="irrelevant", reason="off topic")
+    )
+
+    async def _run():
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(verdict)
+        deps = FarmerContext(query="book an AI visit", session_id="s-open")
+        deps.set_moderation_task(done)
+        return await ai_mod.create_ai_call(SimpleNamespace(deps=deps), "159", "00002", "5058", TECH_ID, SPECIES)
+
+    out = asyncio.run(_run())
+    if failed_open:
+        assert calls["n"] == 1 and "T1" in out
+    else:
+        assert out == "This helpline only handles dairy farming and animal husbandry questions."
+        assert calls == {"n": 0, "reserve": 0}
 
 
 # ── canned caller copy ────────────────────────────────────────────────────────

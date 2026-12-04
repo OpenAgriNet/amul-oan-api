@@ -306,13 +306,16 @@ def test_a_config_that_still_sets_the_old_voice_text_modes_loads():
     VoiceSettings(trace_user_id_mode="hash", trace_text_mode="none")
 
 
-def test_voice_runs_the_prompt_version_its_settings_name(world, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(runtime, "SETTINGS", {"voice": VoiceSettings(agent_prompt_version="gemma4")})
+def test_voice_runs_its_one_prompt_when_settings_name_mixed(world, monkeypatch):  # noqa: F811
+    """Voice has one prompt; "mixed", which prod's voice.yaml sets, still loads and gets it."""
+    monkeypatch.setattr(runtime, "SETTINGS", {"voice": VoiceSettings(agent_prompt_version="mixed")})
 
     built, _ = _agent_input(_voice_turn())
 
-    assert built.agent in voice_agents.voice_agents("gemma4")
-    assert built.agent not in (voice_agents.voice_agent, voice_agents.voice_agent_signed_in)
+    assert built.agent in (voice_agents.voice_agent, voice_agents.voice_agent_signed_in)
+    for model_named in ("gpt-5.1", "gemma4"):
+        with pytest.raises(ValueError):
+            VoiceSettings(agent_prompt_version=model_named)
 
 
 def test_the_nudge_waits_as_long_as_voices_settings_say(monkeypatch):

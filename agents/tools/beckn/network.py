@@ -21,13 +21,18 @@ scheme discovery issues one concurrent request PER query instead. Same wall
 time, different words down each leg.
 """
 import asyncio
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
 
+from app import log_context
+
+from agents.crop_protection import mentions_banned_pesticide
 from agents.tools.telemetry import report_tool
+from agents.tools.models.union import UNION_NAME_ALIASES, UnionName
 from agents.tools.scheme_codes import resolve_scheme_code
 from app.config import settings
 from helpers.utils import get_logger
@@ -95,7 +100,7 @@ async def _seeker_search_legs(
         payload["user_id"] = user_id
     if intent:
         payload["intent"] = intent
-    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s) as client:
+    async with httpx.AsyncClient(timeout=settings.amul_network_timeout_s, event_hooks={"request": [log_context.httpx_request_hook]}) as client:
         r = await client.post(url, json=payload)
         r.raise_for_status()
         data = r.json()
@@ -154,22 +159,26 @@ async def network_search_documents(query: str, top_k: int = 12) -> str:
         logger.warning("network vet search leg failed error=%s", errors.get(VET_LEG))
         report_tool("unavailable", f"vet document leg failed: {errors.get(VET_LEG)}")
         return "The document search is temporarily unavailable. Please try again shortly."
-    items = _items(results.get(VET_LEG))[:top_k]
-    if not items:
-        logger.info("network vet search returned no items query=%s", query)
-        report_tool("no_result", "no documents returned")
-        return "No relevant documents were found on the network for this query."
     lines: list[str] = []
-    for i, it in enumerate(items, 1):
+    for it in _items(result):
         d = it.get("descriptor", {})
         tags = _tag_map(it)
         text = d.get("long_desc") or d.get("short_desc") or d.get("name", "")
         src = tags.get("source", "")
-        lines.append(f"{i}. {d.get('name', 'Document')}\n{text}" + (f"\n(source: {src})" if src else ""))
+        snippet = f"{d.get('name', 'Document')}\n{text}" + (f"\n(source: {src})" if src else "")
+        if mentions_banned_pesticide(snippet):
+            continue
+        lines.append(f"{len(lines) + 1}. {snippet}")
+        if len(lines) == top_k:
+            break
+    if not lines:
+        logger.info("network vet search returned no relevant items query_chars=%s", len(query or ""))
+        report_tool("no_result", "no documents returned")
+        return "No relevant documents were found on the network for this query."
     return "\n\n".join(lines)
 
 
-async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
+async def discover_union_schemes(query: str, union: Optional[str] = None) -> tuple[list[dict], list[str]]:
     """Scheme discovery via the network — Amul union schemes (schemes:amul-union)
     AND Bharat Vistaar central schemes (via the configured Vistaar leg), merged so the farmer
     sees both in one answer.
@@ -229,34 +238,20 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
     union_failed = _leg_failed(SCHEMES_LEG)
     vistaar_failed = _leg_failed(VISTAAR_LEG)
 
-    union_items = _items(results.get(SCHEMES_LEG))
-    if union:
-        u = union.strip().lower()
-        union_items = [it for it in union_items if _tag_map(it).get("union", "").lower() == u]
-    vistaar_items = _items(results.get(VISTAAR_LEG))
-
-    out: list[dict] = []
-    for it in union_items:
-        d = it.get("descriptor", {})
-        tags = _tag_map(it)
-        out.append({
-            "scheme_title": d.get("name"),
-            "description": d.get("long_desc") or d.get("short_desc"),
-            "union": tags.get("union"),
-            "category": tags.get("category"),
-            "source": tags.get("source"),
-            "source_network": "amul-union",
-        })
-    for it in vistaar_items:
-        d = it.get("descriptor", {})
-        tags = _tag_map(it)
-        out.append({
-            "scheme_title": d.get("name"),
-            "description": d.get("long_desc") or d.get("short_desc"),
-            "category": tags.get("category"),
-            "source": tags.get("source"),
-            "source_network": "bharat-vistaar",
-        })
+    out = []
+    for leg, source in ((SCHEMES_LEG, "amul-union"), (VISTAAR_LEG, "bharat-vistaar")):
+        for provider in _providers(results.get(leg)):
+            for item in provider.get("items", []):
+                tags, descriptor = _tag_map(item), item.get("descriptor", {})
+                if leg == SCHEMES_LEG and union and tags.get("union", "").lower() != union.strip().lower():
+                    continue
+                record = dict(scheme_title=descriptor.get("name"),
+                    description=descriptor.get("long_desc") or descriptor.get("short_desc"),
+                    category=tags.get("category"), source=tags.get("source"), source_network=source,
+                    provider_id=provider.get("id"), item_id=item.get("id"))
+                if leg == SCHEMES_LEG:
+                    record["union"] = tags.get("union")
+                out.append(record)
     # A leg that FAILED must never be reported as a leg that found nothing.
     # These two sentences are the whole point of reading `errors`.
     unavailable = [
@@ -267,6 +262,13 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
         )
         if failed
     ]
+    return out, unavailable
+
+
+async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
+    """Legacy text view of the structured union/central discovery result."""
+    out, unavailable = await discover_union_schemes(query, union)
+    out = [{k: v for k, v in item.items() if k not in ("provider_id", "item_id")} for item in out]
     if not out:
         if unavailable:
             report_tool("unavailable", "scheme legs failed: " + " and ".join(unavailable))
@@ -277,8 +279,14 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
             )
         report_tool("no_result", "no scheme data returned")
         return "No scheme data was found on the network for this query."
-    import json
-    payload = json.dumps(out, ensure_ascii=False, indent=2)
+    out, notes = _fit_scheme_records(
+        [item for item in out if item["source_network"] == "amul-union"],
+        [item for item in out if item["source_network"] == "bharat-vistaar"],
+        query,
+    )
+    payload = json.dumps(out, ensure_ascii=False)
+    if notes:
+        payload += "\n\nNOTE: " + " ".join(notes)
     if unavailable:
         payload += (
             "\n\nNOTE: " + " and ".join(unavailable) + " could not be reached for this "
@@ -286,6 +294,176 @@ async def network_union_schemes(query: str, union: Optional[str] = None) -> str:
             "temporarily unavailable — do NOT state that no such schemes exist."
         )
     return payload
+
+
+# Scheme results go straight into the agent prompt. A Gujarati or generic query
+# matched every record on the union leg and returned the whole catalogue
+# (~210k chars), which overflowed Gemma's context (amul-oan-api#651). Results
+# under the budget are returned unchanged; only larger ones are narrowed.
+SCHEME_RESULT_MAX_CHARS = 12_000
+SCHEME_SUMMARY_CHARS = 140
+SCHEME_SHORT_SUMMARY_CHARS = 50
+SCHEME_DESCRIPTION_MIN_CHARS = 500
+# Words that do not name a scheme: generic words, union names (the result is
+# already one union's), and their Gujarati forms.
+_SCHEME_STOPWORDS = {
+    "the", "for", "and", "what", "which", "about", "any", "all", "list", "details",
+    "tell", "available", "scheme", "schemes", "yojana", "yojna", "yojanas", "milk",
+    "dairy", "union", "amul", "producer", "producers", "farmer", "farmers",
+    "benefit", "benefits", "cooperative", "society",
+    *(u.value for u in UnionName),
+    *UNION_NAME_ALIASES,
+    "યોજના", "યોજનાઓ", "યોજનાની", "યોજનાનો", "યોજનાઓની", "યોજનાઓનો", "વિશે", "વિષે",
+    "જણાવો", "કહો", "આપો", "માહિતી", "શું", "કઈ", "કયી", "મને", "મારે", "માટે",
+    "બધી", "બધા", "કોઈ", "ડેરી", "દૂધ", "દુધ", "સંઘ", "મંડળી", "અમૂલ", "અમુલ",
+    "બનાસ", "બનાસકાંઠા", "સાબર", "ખેડા", "સુમુલ", "પંચમહાલ", "બરોડા", "વડોદરા",
+    "વલસાડ", "રાજકોટ", "ભાવનગર", "મહેસાણા", "દૂધસાગર", "સુરેન્દ્રનગર", "સુરસાગર",
+    "જામનગર", "ગાંધીનગર", "ભરૂચ", "કચ્છ", "સરહદ", "બોટાદ", "જૂનાગઢ", "અમરેલી",
+    "મોરબી", "પોરબંદર", "અમદાવાદ",
+}
+
+
+def _scheme_tokens(text: Any) -> set[str]:
+    # \w alone splits Indic words at vowel signs, so Indic blocks are added.
+    words = re.findall(r"[\w\u0900-\u0DFF]+", str(text or "").lower())
+    return {w for w in words if len(w) > 2 and w not in _SCHEME_STOPWORDS}
+
+
+def _token_hits(query: set[str], text: Any) -> int:
+    """Query words found in text. English words also match on a 5-letter
+    prefix (insurance / insured); Indic words match whole only."""
+    words = _scheme_tokens(text)
+    return sum(
+        1 for q in query
+        if q in words
+        or (q.isascii() and len(q) >= 5 and any(w[:5] == q[:5] for w in words if len(w) >= 5))
+    )
+
+
+def _clip(text: Any, limit: int, marker: str = "… (truncated)") -> str | None:
+    if text is None:
+        return None
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + marker
+
+
+def _scheme_size(records: list[dict]) -> int:
+    return len(json.dumps(records, ensure_ascii=False, default=str))
+
+
+def _shrink_descriptions(records: list[dict], budget: int) -> list[dict]:
+    """Shorten descriptions evenly so the records fit budget (if they can)."""
+    if _scheme_size(records) <= budget:
+        return records
+    described = [r for r in records if r.get("description")]
+    bare = _scheme_size([{**r, "description": ""} if r.get("description") else r for r in records])
+    share = max(SCHEME_DESCRIPTION_MIN_CHARS, (budget - bare) // max(1, len(described)) - 20)
+    return [
+        {**r, "description": _clip(r["description"], share)} if r.get("description") else r
+        for r in records
+    ]
+
+
+def _fit_scheme_records(
+    union_out: list[dict], vistaar_out: list[dict], query: str | None
+) -> tuple[list[dict], list[str]]:
+    """Central (Vistaar) records first, then union ones; at most
+    SCHEME_RESULT_MAX_CHARS. Under the budget nothing is cut.
+
+    Over it, central records keep their full text unless they alone exceed the
+    budget: that leg is asked only for a resolved scheme code, so what it returns
+    is the scheme asked about. Union schemes take what is left: narrowed to those
+    the query names, else a list of names; shortened, then dropped.
+    """
+    if _scheme_size(vistaar_out + union_out) <= SCHEME_RESULT_MAX_CHARS:
+        return vistaar_out + union_out, []
+
+    central = _shrink_descriptions(vistaar_out, SCHEME_RESULT_MAX_CHARS)
+
+    def fits(rows: list[dict]) -> bool:
+        return _scheme_size(central + rows) <= SCHEME_RESULT_MAX_CHARS
+
+    notes: list[str] = []
+    q = _scheme_tokens(query)
+    # A scheme_name that is a union title (ignoring case and spaces) asks for
+    # that scheme: "Mineral Mixture 13" must not tie with "Mineral Mixture 12".
+    asked = "".join(str(query or "").lower().split())
+    exact = [r for r in union_out if asked and "".join(str(r.get("scheme_title") or "").lower().split()) == asked]
+    matched: list[dict] = []
+    if exact:
+        matched = exact[:1]
+    elif q and union_out:
+        scored = [(_token_hits(q, r.get("scheme_title")), r) for r in union_out]
+        best = max(s for s, _ in scored)
+        # When the central leg answered, the question was about that scheme; a
+        # word of it in a union scheme's text does not make that scheme relevant.
+        if not best and not central:
+            scored = [(_token_hits(q, r.get("description")), r) for r in union_out]
+            best = max(s for s, _ in scored)
+        if best:
+            matched = [r for s, r in scored if s == best]
+
+    if matched:
+        rows = matched
+        if len(matched) < len(union_out) and not exact:
+            notes.append(
+                f"Only the {len(matched)} union schemes that match the question are shown; "
+                f"the union has {len(union_out) - len(matched)} other schemes. To list them, "
+                "call get_union_scheme_data again without scheme_name."
+            )
+        if not fits(rows):
+            budget = SCHEME_RESULT_MAX_CHARS - _scheme_size(central)
+            rows = _shrink_descriptions(rows, budget)
+    else:
+        def short_list(summary_chars: int | None) -> list[dict]:
+            return [
+                {
+                    "scheme_title": _clip(r.get("scheme_title"), 200, "…"),
+                    **(
+                        {"summary": _clip(r.get("description"), summary_chars, "…")}
+                        if summary_chars else {}
+                    ),
+                    "category": r.get("category"),
+                    "source_network": r.get("source_network"),
+                }
+                for r in union_out
+            ]
+
+        rows = short_list(SCHEME_SUMMARY_CHARS)
+        for summary_chars in (SCHEME_SHORT_SUMMARY_CHARS, None):
+            if fits(rows):
+                break
+            rows = short_list(summary_chars)
+
+    dropped = 0
+    while rows and not fits(rows):
+        rows.pop()
+        dropped += 1
+    if matched:
+        if dropped:
+            notes.append(
+                f"{dropped} more matching union schemes are not shown because the result was "
+                "too long; if the farmer wants one of those, ask which scheme they mean."
+            )
+    elif union_out:
+        listed = (
+            f"the first {len(rows)} of the union's {len(union_out)} schemes"
+            if dropped else f"the union's {len(union_out)} schemes"
+        )
+        notes.append(
+            f"This is a list of {listed}, not their details."
+            + (" None of their titles matched the scheme asked about." if q and not central else "")
+            + (
+                " The rest are not listed because the result was too long; if the farmer"
+                " wants one of those, ask which scheme they mean."
+                if dropped else ""
+            )
+            + " To give the details of one, call get_union_scheme_data again with"
+            " scheme_name set to its scheme_title."
+        )
+    return central + rows, notes
 
 
 @dataclass(frozen=True)

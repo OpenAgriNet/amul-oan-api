@@ -24,11 +24,12 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from dataclasses import replace
 from functools import partial
 from typing import Optional
 
 from agents.tools.farmer import normalize_phone_to_mobile
-from agents.tools.farmer_cache import get_or_fetch_farmer_data
+from agents.tools.farmer_cache import get_or_fetch_farmer_data, lookup_failure_noted
 from app.config import settings
 from app.services.memory import MEMORY_VOICE_ENABLED, MEMORY_VOICE_TIMEOUT_SECONDS, fetch_memory_context, memory_open_for
 from app.llm_core import Step
@@ -46,6 +47,15 @@ from app.voice.trace import check_mode, current_trace, step_tiers
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
+
+# A refusal as irrelevant may be a word speech-to-text misheard (બીજદાન heard as
+# વીજ દાન, electricity donation): with VOICE_MODERATION_ENGLISH_RECHECK on it is
+# asked again on the English pretranslation, which reads it back (#567). Every
+# misheard AI request in the replay was refused as irrelevant. The unsafe
+# refusals are not asked again: aberration covers jailbreaks, crimes and
+# self-harm, cultural_sensitivity communal baiting, and like slurs (offensive)
+# the pretranslation can soften them.
+_RECHECK_IN_ENGLISH = frozenset({"irrelevant"})
 
 # Markers that are dropped from the non-meaningful window entirely (neither
 # counted nor streak-breaking). Excluded turns are skipped, so "5 consecutive
@@ -72,7 +82,7 @@ def _is_eligible_non_meaningful_turn(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    if cleaned in _NON_MEANINGFUL_EXCLUDED_TURNS:
+    if cleaned in _NON_MEANINGFUL_EXCLUDED_TURNS or cleaned.startswith("Runtime context for this turn:"):
         return False
     return True
 
@@ -87,7 +97,8 @@ def _normalize_user_turn_for_non_meaningful(text: str) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
-    match = re.match(r'^\*\*User:\*\*\s*"?(.*?)"?$', cleaned, flags=re.IGNORECASE)
+    # Searched: a saved note can come before the caller's words (agents/tools/ai_call.py).
+    match = re.search(r'\*\*User:\*\*\s*"?(.*?)"?$', cleaned, flags=re.IGNORECASE)
     if match:
         cleaned = (match.group(1) or "").strip()
     # Remove balanced outer quotes if still present.
@@ -96,27 +107,39 @@ def _normalize_user_turn_for_non_meaningful(text: str) -> str:
     return cleaned
 
 
-def _collect_recent_user_turns_for_non_meaningful(history: list, current_query: str, limit: int = 5) -> list[str]:
-    turns: list[str] = []
-    for msg in reversed(history or []):
-        for part in getattr(msg, "parts", []) or []:
-            if getattr(part, "part_kind", "") != "user-prompt":
-                continue
+def _collect_recent_user_turns_for_non_meaningful(
+    history: list, current_query: str, limit: int = 5
+) -> list[tuple[str, str]]:
+    """Pair each eligible caller turn with the prompt it could be answering."""
+    unclear_turns = {
+        HISTORY_MARKERS[key] for key in ("fragment", "low_confidence", "stt_no_audio", "stt_unclear")
+    }
+    turns: list[tuple[str, str]] = []
+    assistant_prompt = ""
+    keep_assistant_text = False
+    for message in history:
+        for part in getattr(message, "parts", ()) or ():
             content = getattr(part, "content", None)
-            if not isinstance(content, str):
+            if not isinstance(content, str) or not content.strip():
                 continue
-            normalized = _normalize_user_turn_for_non_meaningful(content)
-            if not _is_eligible_non_meaningful_turn(normalized):
-                continue
-            turns.append(normalized)
-            if len(turns) >= limit - 1:
-                break
-        if len(turns) >= limit - 1:
-            break
-    turns.reverse()
-    normalized_current = _normalize_user_turn_for_non_meaningful(current_query)
-    if _is_eligible_non_meaningful_turn(normalized_current):
-        turns.append(normalized_current)
+            kind = getattr(part, "part_kind", "")
+            if kind == "user-prompt":
+                caller_text = _normalize_user_turn_for_non_meaningful(content)
+                if _is_eligible_non_meaningful_turn(caller_text):
+                    turns.append((caller_text, assistant_prompt))
+                # Retain the question across synthetic turns and requests to
+                # repeat unclear audio. Their canned replies are not new prompts.
+                keep_assistant_text = (
+                    _is_eligible_non_meaningful_turn(caller_text) and caller_text not in unclear_turns
+                )
+                if keep_assistant_text:
+                    assistant_prompt = ""
+            elif kind == "text" and keep_assistant_text:
+                assistant_prompt = f"{assistant_prompt} {content.strip()}".strip()[-600:]
+
+    caller_text = _normalize_user_turn_for_non_meaningful(current_query)
+    if _is_eligible_non_meaningful_turn(caller_text):
+        turns.append((caller_text, assistant_prompt))
     return turns[-limit:]
 
 
@@ -161,22 +184,19 @@ class VoiceBackground:
         self._history_text = turn.query
         history = list(turn.history)
         self._moderation_recent_history = "\n\n".join(format_message_pairs(history, 2))
-        self._non_meaningful_turns = _collect_recent_user_turns_for_non_meaningful(history, turn.query, limit=5)
+        window = _collect_recent_user_turns_for_non_meaningful(history, turn.query)
+        self._non_meaningful_turns = [caller for caller, _ in window]
+        self._booking_attempted = False
         self._started_at: dict[str, float] = {}
         self._done_at: dict[str, float] = {}
-        self._moderation_task = self._timed(
-            "moderation",
-            check_moderation(
-                text=turn.query,
-                source_lang=self._source_lang,
-                recent_history_text=self._moderation_recent_history,
-                execution=execution,
-            ),
-        )
+        # The English pretranslation, once it is in: a refusal may be asked again on it.
+        self._english: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._moderation_task = self._timed("moderation", self._moderate())
         self._non_meaningful_task = self._timed(
             "non_meaningful",
             check_non_meaningful_streak(
                 user_turns=self._non_meaningful_turns,
+                assistant_prompts=[assistant for _, assistant in window],
                 source_lang=self._source_lang,
                 execution=execution,
             ),
@@ -190,8 +210,11 @@ class VoiceBackground:
             and memory_open_for(self._mobile)
         )
         self._memory_task: Optional[asyncio.Task] = None
+        self._farmer_lookup: dict = {}
         self._farmer_task = (
-            asyncio.create_task(get_or_fetch_farmer_data(self._mobile))
+            asyncio.create_task(
+                lookup_failure_noted(get_or_fetch_farmer_data(self._mobile), self._farmer_lookup)
+            )
             if self._mobile
             else None
         )
@@ -219,7 +242,8 @@ class VoiceBackground:
         later, and that wait is not the check's latency."""
         self._started_at[name] = time.monotonic()
         task = asyncio.create_task(check)
-        task.add_done_callback(lambda _t: self._done_at.__setitem__(name, time.monotonic()))
+        # setdefault: moderation stamps its own end before an English recheck.
+        task.add_done_callback(lambda _t: self._done_at.setdefault(name, time.monotonic()))
         return task
 
     def _duration_ms(self, name: str) -> float:
@@ -247,6 +271,12 @@ class VoiceBackground:
         if self._farmer_task is None:
             return None
         return await self._farmer_task
+
+    @property
+    def farmer_lookup_failure(self) -> Optional[str]:
+        """Why the farmer fetch failed, when it did: timeout, retry_backoff,
+        provider_error, exception, refresh_in_flight or non_authoritative."""
+        return self._farmer_lookup.get("reason")
 
     @property
     def memory_read_allowed(self) -> bool:
@@ -285,6 +315,9 @@ class VoiceBackground:
         """What history keeps for the caller's turn: the English pretranslation
         gave, or the marker it left when it gave nothing."""
         self._history_text = text
+        if not self._english.done():
+            translated = text not in HISTORY_MARKERS.values() and text != self._turn.query
+            self._english.set_result(text if translated else "")
 
     async def decline(self) -> Optional[ClassifierResult]:
         """The decline for a query moderation rejected, else None."""
@@ -293,6 +326,9 @@ class VoiceBackground:
             return await self._decline(verdict)
         return None
 
+    def record_booking_attempt(self) -> None:
+        self._booking_attempted = True
+
     async def gate(self) -> Optional[ClassifierResult]:
         declined = await self.decline()
         if declined is not None:
@@ -300,7 +336,13 @@ class VoiceBackground:
         # Resolving here also reaps the classifier task on the normal agent path.
         streak = await self._resolve_non_meaningful()
         if streak is not None and streak.five_consecutive_non_meaningful:
-            return self._hang_up(streak)
+            if not self._booking_attempted:
+                return self._hang_up(streak)
+            logger.info(
+                "Suppressed non-meaningful hang-up on AI booking turn session_id=%s process_id=%s",
+                self._turn.session_id,
+                self._process_id,
+            )
         return None
 
     async def close(self) -> None:
@@ -321,6 +363,57 @@ class VoiceBackground:
                 await _cancel_and_reap(task)
             except Exception:
                 pass
+
+    async def _moderate(self) -> ModerationVerdict:
+        """Moderation on the caller's words as they came. With the recheck on, a
+        refusal in _RECHECK_IN_ENGLISH is asked again on the English
+        pretranslation, and that verdict stands. If the second call fails or
+        raises, the first refusal stands: no verdict would let the turn, and a
+        booking, through. The reason keeps the first verdict, and the attempts
+        both calls', for the rollout check. The moderation stage is timed on the
+        first call. Pretranslation always hands its text over before anything
+        reads the verdict, so the wait for it is never on a reader's path first."""
+        verdict = await check_moderation(
+            text=self._turn.query,
+            source_lang=self._source_lang,
+            recent_history_text=self._moderation_recent_history,
+            execution=self._execution,
+        )
+        self._done_at["moderation"] = time.monotonic()
+        if not (settings.voice_moderation_english_recheck and verdict.category in _RECHECK_IN_ENGLISH):
+            return verdict
+        english = (await self._english).strip()
+        if not english:
+            return verdict
+        try:
+            recheck = await check_moderation(
+                text=english,
+                source_lang="en",
+                recent_history_text=self._moderation_recent_history,
+                execution=self._execution,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Moderation recheck in English raised %s; the refusal stands session_id=%s process_id=%s",
+                type(exc).__name__, self._turn.session_id, self._process_id,
+            )
+            return replace(verdict, reason=f"{verdict.reason} (english recheck raised {type(exc).__name__})")
+        logger.info(
+            "Moderation rechecked in English: %s -> %s session_id=%s process_id=%s",
+            verdict.category, recheck.category, self._turn.session_id, self._process_id,
+        )
+        attempts = [
+            {**attempt, "call": call}
+            for call, checked in (("first", verdict), ("english_recheck", recheck))
+            for attempt in checked.attempts or []
+        ]
+        if recheck.failed_open or recheck.failed_closed:
+            return replace(verdict, reason=f"{verdict.reason} (english recheck failed: {recheck.reason})", attempts=attempts)
+        return replace(
+            recheck,
+            reason=f"english recheck of {verdict.category} ({verdict.reason}): {recheck.reason}",
+            attempts=attempts,
+        )
 
     async def _resolve_moderation(self) -> Optional[ModerationVerdict]:
         if self._moderation_resolved:

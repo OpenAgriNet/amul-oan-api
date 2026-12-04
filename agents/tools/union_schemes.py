@@ -42,6 +42,8 @@ async def prepare_get_union_scheme_data(
     bail-out for farmers from unions whose scheme catalog isn't ingested
     (e.g., dudhsagar). The LLM won't see the tool in its schema this turn, so it can't call it.
     """
+    if getattr(ctx.deps, "_selector_ui", None) is not None:
+        return None
     if has_union_scheme_catalog(ctx.deps):
         return tool_def
     logger.info(
@@ -69,7 +71,8 @@ async def get_union_scheme_data(ctx: RunContext[FarmerContext], scheme_name: str
     Args:
         scheme_name: Optional scheme the user named, in their own words
             ("cattle insurance", "Kisan Credit Card", "પાક વીમો"). Omit for the
-            farmer's full union scheme list.
+            farmer's union scheme list (names and one-line summaries when the
+            list is long; call again with a scheme_name for its details).
 
     Returns:
         A JSON-formatted string of scheme records, or a clear no-data message.

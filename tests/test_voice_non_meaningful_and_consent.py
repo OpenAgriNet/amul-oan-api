@@ -83,24 +83,26 @@ def test_non_meaningful_less_than_five_turns_returns_false():
 def test_non_meaningful_asks_the_classifier_tier_about_the_last_five_turns(monkeypatch):
     seen = {}
 
-    async def fake_create(client, model, user_turns, source_lang):
-        seen.update(client=client, model=model, turns=user_turns)
+    async def fake_create(client, model, user_turns, source_lang, assistant_prompts, **_kw):
+        seen.update(client=client, model=model, turns=user_turns, prompts=assistant_prompts)
         return _resp('{"five_consecutive_non_meaningful": true, "reason": "filler"}')
 
     monkeypatch.setattr(nm, "_create_non_meaningful_response", fake_create)
 
     verdict = asyncio.run(nm.check_non_meaningful_streak(
         user_turns=["first", *_FIVE], source_lang="gu", execution=_execution(),
+        assistant_prompts=["discarded", "", "", "", "", "Should I book the visit?"],
     ))
 
     assert verdict.five_consecutive_non_meaningful is True
     assert isinstance(seen["client"], AsyncOpenAI)
     assert seen["model"] == "gemma-classifier"
     assert seen["turns"] == _FIVE
+    assert seen["prompts"] == ["", "", "", "", "Should I book the visit?"]
 
 
 def test_non_meaningful_fails_open_on_timeout(monkeypatch):
-    async def slow(client, model, user_turns, source_lang):
+    async def slow(client, model, user_turns, source_lang, assistant_prompts, **_kw):
         raise asyncio.TimeoutError
 
     monkeypatch.setattr(nm, "_create_non_meaningful_response", slow)
@@ -174,7 +176,7 @@ def test_classify_consent_empty_reply_is_other():
 def test_consent_uses_the_non_meaningful_tier(monkeypatch):
     seen = {}
 
-    async def fake_create(client, model, reply, source_lang):
+    async def fake_create(client, model, reply, source_lang, **_kw):
         seen.update(client=client, model=model, reply=reply)
         return _resp('{"intent": "affirmative", "reason": "yes"}')
 
@@ -189,7 +191,7 @@ def test_consent_uses_the_non_meaningful_tier(monkeypatch):
 
 @pytest.mark.parametrize("error", [asyncio.TimeoutError(), ConnectionError("down")])
 def test_consent_never_raises_and_never_says_no_on_failure(monkeypatch, error):
-    async def broken(client, model, reply, source_lang):
+    async def broken(client, model, reply, source_lang, **_kw):
         raise error
 
     monkeypatch.setattr(oc, "_create_consent_response", broken)

@@ -8,13 +8,14 @@ from typing import Optional
 from pydantic_ai import RunContext
 
 from agents.deps import FarmerContext
-from agents.tools.ai_call import _book_via_network
+from agents.tools.ai_call import _book_via_network, session_booking_confirmed
 from agents.tools.telemetry import report_tool
 from agents.voice.models.ai_call import AISpecies
 from agents.voice.services.farmer_identity import (
     CODE_PATTERN,
     invalid_identity_code_field,
 )
+from app.turn.external_writes import acts_externally
 from app.voice.models.union import UNION_BANNED_MESSAGE, any_union_banned_from_ai_calls
 from helpers.utils import get_logger
 
@@ -33,6 +34,8 @@ INVALID_IDENTIFIERS_MESSAGE = (
     "Artificial insemination call booking failed. "
     "The farmer or technician details are not available."
 )
+# Only the model sees it: the turn's reply is never spoken.
+SUPERSEDED_MESSAGE = "Not booked: the caller kept talking, and a newer request handles what they said."
 
 
 def _invalid_booking_identifier(
@@ -57,6 +60,7 @@ def _invalid_booking_identifier(
     return None
 
 
+@acts_externally  # books an AI technician visit
 async def create_ai_call(
     ctx: RunContext[FarmerContext],
     union_code: str,
@@ -91,8 +95,8 @@ async def create_ai_call(
     """
     session_id = ctx.deps.session_id
     logger.info(
-        "AI call tool invoked: session=%s union=%s society=%s user_id=%s species=%s",
-        session_id, union_code, society_code, user_id, species.value,
+        "AI call tool invoked: union=%s society=%s species=%s",
+        union_code, society_code, species.value,
     )
 
     # Moderation runs concurrently with the agent, so this booking write must
@@ -100,6 +104,8 @@ async def create_ai_call(
     if not await ctx.deps.ensure_in_scope():
         logger.info("AI call blocked: query failed moderation; session=%s", session_id)
         return "This helpline only handles dairy farming and animal husbandry questions."
+
+    ctx.deps.record_voice_booking_attempt()
 
     # Union ban is a policy gate, not a booking write: refuse before Redis
     # reservation and before the booking. farmer_unions may be missing on test
@@ -122,16 +128,25 @@ async def create_ai_call(
     )
     if invalid_field is not None:
         logger.warning(
-            "AI call blocked: invalid %s; session=%s union=%s society=%s user_id=%s",
-            invalid_field, session_id, union_code, society_code, user_id,
+            "AI call blocked: invalid %s; union=%s society=%s",
+            invalid_field, union_code, society_code,
         )
         report_tool("error", f"invalid {invalid_field}")
         return INVALID_IDENTIFIERS_MESSAGE
 
+    # Raya sends a new request when the caller keeps talking, and that request
+    # takes the call over. This turn's reply will not be heard and its turn is
+    # not saved, so it must not book: the newer request has the caller's full
+    # words and decides.
+    if await ctx.deps.superseded():
+        logger.info("AI call not booked: a newer request took the call over; session=%s", session_id)
+        return SUPERSEDED_MESSAGE
+
     # Chat's Beckn booking: one reservation per session whatever
     # AI_CALL_BOOKING_GUARD_ENABLED says, released only when the booking
     # provably did not happen.
-    return await _book_via_network(
+    heat_alert_event_id = getattr(ctx.deps, "heat_alert_event_id", None)
+    message = await _book_via_network(
         union_code,
         society_code,
         farmer_code,
@@ -147,5 +162,10 @@ async def create_ai_call(
         },
         tool_call_id=getattr(ctx, "tool_call_id", None),
         guard=True,
-        heat_alert_event_id=getattr(ctx.deps, "heat_alert_event_id", None),
+        heat_alert_event_id=heat_alert_event_id,
     )
+    # The ticket on the reservation, not the wording of the message: a pending
+    # or unconfirmed booking must keep the farmer on the line.
+    if heat_alert_event_id and await session_booking_confirmed(session_id):
+        ctx.deps.heat_alert_booked = True
+    return message

@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -94,7 +94,9 @@ _REPEAT_REQUEST_RE = re.compile(
     r"having (some )?trouble (processing|answering))",
     re.IGNORECASE,
 )
-_USER_QUERY_WRAPPER_RE = re.compile(r'^\*\*User:\*\*\s*"(.*)"$', re.DOTALL)
+# Searched, not matched from the start: a turn that told the caller a booking
+# they had not heard saved that note ahead of their words (agents/tools/ai_call.py).
+_USER_QUERY_WRAPPER_RE = re.compile(r'\*\*User:\*\*\s*"(.*)"$', re.DOTALL)
 
 
 def _history_exchanges(history: list) -> list[tuple[Optional[str], str]]:
@@ -143,7 +145,7 @@ def _pretranslation_context(history: list) -> list[tuple[str, str]]:
             elif user in _SILENT_USER_MARKERS:
                 user = None
         if user is not None:
-            match = _USER_QUERY_WRAPPER_RE.match(user)
+            match = _USER_QUERY_WRAPPER_RE.search(user)
             if match:
                 user = match.group(1).strip()
             if "[unclear" in user.lower():
@@ -181,42 +183,113 @@ def _canonical_history_user_text(kind: str, fallback: str = "") -> str:
 _SPECIES_YOUNG_HINT_STEMS = {"camel calf": "ઊંટ", "goat kid": "બકર", "lamb": "ઘેટ"}
 
 
+# Glossary terms are matched word by word (#610). A fuzzy score over the whole
+# message matched words that only look alike, and the prompt then made the
+# translator use that term's English: "દૂધની અંદર લોહી આવે છે" (blood comes in the
+# milk) scored 82 against "લોહી જરે છે" and was translated "BLOOD IN URINE";
+# સાયડામાં (in the shade) became diarrhoea through ઝાડા. A word may take a case
+# ending, and a term's last vowel may change only as its noun declines (આફરો ->
+# આફરા), so પાડો (a male buffalo calf) does not match પાડી or પાડવા.
+_GU_WORD_RE = re.compile(r"[\u0a80-\u0aff]+|[A-Za-z]+")
+# Long and short ી/િ and ૂ/ુ are one vowel here, as speech-to-text writes either
+# (બિજદાન for બીજદાન): words, terms and the endings below are in that form.
+_GU_VOWEL_LENGTH = str.maketrans({"ી": "િ", "ૂ": "ુ", "ઈ": "ઇ", "ઊ": "ઉ"})
+_GU_CASE_ENDING = "(?:ને|નો|નિ|નું|ના|નાં|થિ|માં|મા|માંથિ|પર)?"
+_GU_FINAL_VOWELS = ("ું", "ો", "િ", "ા", "ે", "ુ", "ૈ", "ૌ")
+_GU_DECLINED = {"ો": ("ો", "ા"), "ું": ("ું", "ુ", "ા", "ાં", "ો")}
+# A vowel sign speech-to-text doubles (વિિયાણ) is one.
+_GU_DOUBLED_SIGN_RE = re.compile(r"([\u0a81-\u0a83\u0abe-\u0acc])\1+")
+# Speech-to-text's spellings of વિયાણ (calving) in prod voice, 22 Oct-18 Nov, put
+# back in the caller's words before they are matched. Input only: the text the
+# translator gets is unchanged. વિયાવાની (about to calve) stays as it is.
+_GU_CALLER_SPELLINGS = (("વયાણ", "વિયાણ"), ("વ્યાણ", "વિયાણ"), ("બિયાણ", "વિયાણ"), ("વિહાણ", "વિયાણ"))
+
+
+def _gu_words(text: str) -> list[str]:
+    text = text.replace("\u200c", "").replace("\u200d", "").lower().translate(_GU_VOWEL_LENGTH)
+    return _GU_WORD_RE.findall(_GU_DOUBLED_SIGN_RE.sub(r"\1", text))
+
+
+def _caller_spelling(word: str) -> str:
+    for heard, said in _GU_CALLER_SPELLINGS:
+        if word.startswith(heard):
+            return said + word[len(heard):]
+    return word
+
+
+@lru_cache(maxsize=None)
+def _gu_word_rule(term: str) -> tuple[str, Optional[re.Pattern]]:
+    """The stem a word matching ``term`` starts with, and the pattern it must
+    match: ``term`` with a case ending, or with its last vowel declined. A Latin
+    word matches only itself."""
+    if not ("\u0a80" <= term[:1] <= "\u0aff"):
+        return term, None
+    ending = next((v for v in _GU_FINAL_VOWELS if term.endswith(v) and len(term) > len(v) + 1), None)
+    if ending is None:
+        # A short term takes a case ending only: જર (placenta) is not જરે (oozes).
+        stem, endings = term, (r"[ાિુેૈોૌ]?" if len(term) > 2 else "")
+    else:
+        stem = term[: -len(ending)]
+        endings = "(?:" + "|".join(map(re.escape, _GU_DECLINED.get(ending, (ending,)))) + ")"
+    return stem, re.compile(re.escape(stem) + endings + _GU_CASE_ENDING)
+
+
+def _gu_word_matches(word: str, term: str) -> bool:
+    if word == term:
+        return True
+    pattern = _gu_word_rule(term)[1]
+    return pattern is not None and pattern.fullmatch(word) is not None
+
+
+def _glossary_variants(field: str) -> list[tuple[str, ...]]:
+    """The words of each spelling a glossary field gives: "ગેસ આફરો,ફૂલી જવું" and
+    "કાળીયો તાવ (એન્થ્રેક્સ)" hold two each."""
+    parts = re.split(r"[,/;|()]", field or "")
+    return [tuple(words) for words in (_gu_words(p) for p in parts) if words]
+
+
+@lru_cache(maxsize=1)
+def _glossary_index() -> dict:
+    """Each glossary spelling by the stem of its first word: {stem: [(row number,
+    row, words)]}, so a message is checked only against spellings it can match."""
+    index: dict = {}
+    for order, tp in enumerate(TERM_PAIRS):
+        for variant in _glossary_variants(tp.gu) + _glossary_variants(tp.transliteration):
+            index.setdefault(_gu_word_rule(variant[0])[0], []).append((order, tp, variant))
+    return index
+
+
 def _get_glossary_hints_for_gu_query(text: str, max_results: int = 7) -> str:
-    """Fuzzy-match Gujarati input against glossary gu/transliteration fields.
+    """Glossary terms whose words are in the Gujarati input (or their
+    transliteration in its Latin words).
 
     Returns a compact hint string like:
       આફરો = Bloat (rumen tympany)
       આંચળ = Udder / Teat
     """
-    from rapidfuzz import fuzz as _fuzz
-
     if not text or not text.strip():
         return ""
 
-    text_lower = text.lower().strip()
-    scored: list[tuple[str, str, float]] = []
+    words = [_caller_spelling(word) for word in _gu_words(text)]
+    index = _glossary_index()
+    # Row number -> (row, word count of its longest spelling found).
+    found: dict[int, tuple] = {}
+    for i, word in enumerate(words):
+        for end in range(1, len(word) + 1):
+            for order, tp, variant in index.get(word[:end], ()):
+                k = len(variant)
+                if k > found.get(order, (None, 0))[1] and i + k <= len(words) \
+                        and all(_gu_word_matches(words[i + j], variant[j]) for j in range(k)):
+                    found[order] = (tp, k)
 
-    for tp in TERM_PAIRS:
+    scored: list[tuple[str, str, float]] = []
+    for order in sorted(found):
+        tp, k = found[order]
         stem = _SPECIES_YOUNG_HINT_STEMS.get((tp.en or "").strip().lower())
         if stem and stem not in text:
             continue
-        scores: list[float] = []
-        gu_lower = (tp.gu or "").lower().strip()
-        translit_lower = (tp.transliteration or "").lower().strip()
-
-        # Check substring containment first (fast path), ignoring empty fields.
-        if gu_lower:
-            scores.append(100.0 if gu_lower in text_lower else _fuzz.partial_ratio(gu_lower, text_lower))
-        if translit_lower:
-            scores.append(
-                100.0 if translit_lower in text_lower else _fuzz.partial_ratio(translit_lower, text_lower)
-            )
-        if not scores:
-            continue
-        best = max(scores)
-
-        if best >= 75:
-            scored.append((tp.gu, tp.en, best))
+        # A longer term found is the more specific hint.
+        scored.append((tp.gu, tp.en, float(k)))
 
     if not scored:
         return ""
@@ -272,6 +345,7 @@ def _apply_exact_glossary_transliteration_replacements(source_text: str, transla
 # ગેસ is a real veterinary term (bloat), so the species corruption table below
 # is the one thing that stays conditional — applied on a turn that did not ask
 # the species, it would turn "my cow has gas" into "cow".
+_BOOKING_QUESTION_RE = re.compile(r"insemination|confirm", re.IGNORECASE)
 _SPECIES_QUESTION_RE = re.compile(r"cow\s+or\s+(a\s+)?buffalo|buffalo\s+or\s+(a\s+)?cow", re.IGNORECASE)
 
 
@@ -339,11 +413,40 @@ def _conversation_context(conversation: Optional[Sequence[tuple[str, str]]]) -> 
     return block
 
 
+def _heat_alert_context(script: str, conversation: Optional[Sequence[tuple[str, str]]]) -> str:
+    """The reply a heat-alert call's booking turns on: the first one, to the script
+    Sarlaben speaks outside our history, and the yes/no on the booking after it.
+    The species and technician answers keep the rules they already have: this text
+    in front of them turned the ASR's કાય માટે (for cow) into "For what?"."""
+    last = next((text for speaker, text in reversed(conversation or []) if speaker == "Assistant"), None)
+    if last is not None and not _BOOKING_QUESTION_RE.search(last):
+        return ""
+    block = ""
+    if last is None:
+        block += (
+            "\nThis is Sarlaben's outbound heat-alert call: Sarlaben rang the farmer and opened with "
+            f"«{script}»\nThe message is the farmer's answer to that offer to register an artificial "
+            "insemination ticket.\n"
+        )
+    block += (
+        "\nOn this call a short reply to the booking question is an answer, not noise: હા, હ, હં, હા જી, "
+        "જી, ઓકે, બરાબર, કરો, કરી દો -> 'Yes.'; ના, નહી, નથી, ના ના -> 'No.'; હમ, હમ્મ -> 'Hmm.' (only these two, "
+        "spelled with મ: હં is 'Yes.'). A greeting stays a greeting.\n"
+    )
+    if last is not None and "confirm" in last.lower():
+        block += (
+            "The last assistant turn read a booking back: translate an agreement as 'Yes, confirm the booking.', "
+            "and only a clear agreement.\n"
+        )
+    return block
+
+
 def _build_openai_pretranslation_messages(
     source_name: str,
     source_code: str,
     text: str,
     conversation: Optional[Sequence[tuple[str, str]]] = None,
+    call_context: str = "",
 ) -> list[dict[str, str]]:
     # -- Domain context ------------------------------------------------
     domain_preamble = (
@@ -360,7 +463,7 @@ def _build_openai_pretranslation_messages(
         "- Do not infer animal species. If cow/buffalo/sheep/goat is unclear, write 'unclear animal' or keep the uncertain token.\n"
     )
 
-    domain_preamble += _conversation_context(conversation)
+    domain_preamble += _conversation_context(conversation) + call_context
 
     # -- Ambiguity hints from ambiguity_terms.json ---------------------
     # include_ask=False so "ask" type entries (clarifying-question rules
@@ -396,6 +499,10 @@ def _build_openai_pretranslation_messages(
     ]
 
 
+#: Voice pretranslation's output cap when its tier sets no max_output_tokens.
+PRETRANSLATION_MAX_OUTPUT_TOKENS = 1024
+
+
 async def _create_pretranslation_response(
     client: AsyncOpenAI,
     model: str,
@@ -405,6 +512,7 @@ async def _create_pretranslation_response(
     text: str,
     max_tokens: int,
     conversation: Optional[Sequence[tuple[str, str]]] = None,
+    call_context: str = "",
 ):
     """Single OpenAI-compatible pretranslation call, parametrized by (client, model).
 
@@ -414,7 +522,7 @@ async def _create_pretranslation_response(
         client.chat.completions.create(
             model=model,
             messages=_build_openai_pretranslation_messages(
-                source_name, source_code, text, conversation
+                source_name, source_code, text, conversation, call_context
             ),
             max_completion_tokens=max_tokens,
             response_format={"type": "json_object"},
@@ -450,12 +558,13 @@ async def _translate_to_english_pretranslation(
     label: str,
     translation_provider_label: str,
     extra_metadata: Optional[dict] = None,
-    max_tokens: int = 1024,
+    max_tokens: int = PRETRANSLATION_MAX_OUTPUT_TOKENS,
     conversation: Optional[Sequence[tuple[str, str]]] = None,
+    call_context: str = "",
 ) -> str:
     """Single parametrized pretranslation body — the collapse of the former
-    ``translate_to_english_with_gpt5_mini`` / ``translate_to_english_with_oss_vllm``
-    twins (identical bodies bar the client/model/langfuse-label). The two public
+    managed-OpenAI and OSS-vLLM translate_to_english twins (identical bodies bar
+    the client/model/langfuse-label). The two public
     wrappers below supply the managed-OpenAI vs OSS-vLLM (client, model, label);
     everything else — early-returns, glossary replacement, empty/timeout handling,
     the Langfuse ``query_pretranslation`` observation — is shared verbatim.
@@ -481,6 +590,7 @@ async def _translate_to_english_pretranslation(
                 text=text,
                 max_tokens=max_tokens,
                 conversation=conversation,
+                call_context=call_context,
             )
             translated_text = _extract_translation_from_response(response)
             if not translated_text:
@@ -514,6 +624,7 @@ async def _translate_to_english_pretranslation(
                 text=text,
                 max_tokens=max_tokens,
                 conversation=conversation,
+                call_context=call_context,
             )
             translated_text = _extract_translation_from_response(response)
             if not translated_text:
@@ -527,7 +638,8 @@ async def _translate_to_english_pretranslation(
             observation.update(output=translated_text)
             return translated_text
     except asyncio.TimeoutError as e:
-        logger.error(
+        # Raised to the tier walker, which falls back: degraded here.
+        logger.warning(
             "%s pretranslation timed out - source_lang=%s model=%s timeout_seconds=%.2f query_chars=%s",
             label,
             source_lang,
@@ -545,6 +657,7 @@ async def _pretranslate_on(
     source_lang: str,
     conversation: Sequence[tuple[str, str]],
     pipeline_profile: str,
+    call_context: str = "",
 ) -> str:
     """One attempt on the tier ``llm_core`` chose: voice's OSS or managed call,
     by the tier's kind."""
@@ -557,7 +670,9 @@ async def _pretranslate_on(
             label="OSS vLLM",
             translation_provider_label="vllm",
             extra_metadata={"pipeline_profile": pipeline_profile or "oss"},
+            max_tokens=target.max_output_tokens(PRETRANSLATION_MAX_OUTPUT_TOKENS),
             conversation=conversation,
+            call_context=call_context,
         )
     return await _translate_to_english_pretranslation(
         text,
@@ -566,7 +681,9 @@ async def _pretranslate_on(
         model=target.model_name,
         label="OpenAI",
         translation_provider_label=target.provider,
+        max_tokens=target.max_output_tokens(PRETRANSLATION_MAX_OUTPUT_TOKENS),
         conversation=conversation,
+        call_context=call_context,
     )
 
 
@@ -602,6 +719,12 @@ async def _voice_pretranslation(
         )
         # Recent understood conversation — see _pretranslation_context.
         _pretranslation_conversation = _pretranslation_context(list(turn.history))
+        _heat_alert = turn.call.heat_alert if turn.call is not None else None
+        _call_context = (
+            _heat_alert_context(_heat_alert.script, _pretranslation_conversation)
+            if _heat_alert and _heat_alert.script
+            else ""
+        )
 
         async def _run_pretranslation_attempt(a):
             nonlocal _pretranslation_actual_tier, _pretranslation_actual_provider, _pretranslation_actual_model
@@ -619,6 +742,7 @@ async def _voice_pretranslation(
                     source_lang=requested_source_lang,
                     conversation=_pretranslation_conversation,
                     pipeline_profile=execution.profile_name,
+                    call_context=_call_context,
                 )
             except Exception as _attempt_exc:
                 attempt_info["status"] = "error"

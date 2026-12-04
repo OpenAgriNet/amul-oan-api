@@ -25,6 +25,8 @@ from typing import Any, Mapping, Optional
 
 import httpx
 
+from app import log_context
+
 from app.config import settings
 from app.core.cache import redis_client
 from helpers.utils import get_logger
@@ -1063,7 +1065,9 @@ class BecknOperationClient:
         # changes that segment to e.g. ``init/`` and fails route matching.
         url = f"{settings.beckn_bap_caller_url.rstrip('/')}/{operation.action}"
         owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=settings.amul_network_timeout_s)
+        client = self._http_client or httpx.AsyncClient(
+            timeout=settings.amul_network_timeout_s, event_hooks={"request": [log_context.httpx_request_hook]}
+        )
         try:
             for attempt in range(1, settings.beckn_forward_connect_attempts + 1):
                 try:

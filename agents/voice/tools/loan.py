@@ -17,6 +17,7 @@ from agents.deps import FarmerContext
 from agents.tools.telemetry import report_tool
 from agents.voice.services import loan_eligibility as le
 from app.config import settings
+from app.turn.external_writes import acts_externally
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -119,6 +120,8 @@ async def _resolve_accounts(ctx: RunContext[FarmerContext]):
         return accounts
 
 
+# Only confirmed=true issues the loan code and sends the SMS.
+@acts_externally(when=lambda args: bool(args.get("confirmed")))
 async def check_loan_eligibility(ctx: RunContext[FarmerContext], confirmed: bool = False) -> str:
     """
     Check a farmer's micro-loan eligibility and — only after the farmer CONFIRMS —
@@ -160,8 +163,9 @@ async def check_loan_eligibility(ctx: RunContext[FarmerContext], confirmed: bool
         session_id=ctx.deps.session_id,
         confirm=confirmed,
     )
-    logger.info("check_loan_eligibility outcome=%s session=%s code=%s sms=%s",
-                result.outcome, ctx.deps.session_id, result.code, result.sms_status)
+    # The loan code is the farmer's to redeem: logged only as present or not.
+    logger.info("check_loan_eligibility outcome=%s session=%s code_issued=%s sms=%s",
+                result.outcome, ctx.deps.session_id, bool(result.code), result.sms_status)
     if result.outcome in (le.DISABLED, le.ERROR):
         report_tool("unavailable", f"loan eligibility service: {result.outcome}")
     elif result.outcome == le.NO_PHONE:

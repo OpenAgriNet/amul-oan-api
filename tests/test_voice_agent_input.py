@@ -88,6 +88,8 @@ def world(monkeypatch):
         "prefetches": [],
         "scheme_summary": "",
         "trims": [],
+        "unheard": None,
+        "unheard_asked": [],
     }
 
     async def _moderation(**_kw):
@@ -141,6 +143,10 @@ def world(monkeypatch):
         seen["trims"].append(kwargs)
         return list(history)
 
+    async def _unheard(session_id, history):
+        seen["unheard_asked"].append((session_id, history))
+        return seen["unheard"]
+
     monkeypatch.setattr(bg, "check_moderation", _moderation)
     monkeypatch.setattr(bg, "check_non_meaningful_streak", _streak)
     monkeypatch.setattr(bg, "get_or_fetch_farmer_data", _fetch)
@@ -154,6 +160,7 @@ def world(monkeypatch):
     monkeypatch.setattr(ai, "update_message_history", _history)
     monkeypatch.setattr(ai, "_build_union_scheme_summary", _schemes)
     monkeypatch.setattr(ai, "trim_history", _trim)
+    monkeypatch.setattr(ai, "unheard_booking_note", _unheard)
     yield seen
     for coro, _label in seen["spawned"]:
         coro.close()
@@ -287,7 +294,9 @@ def test_a_known_farmer_gets_the_signed_in_agent_and_their_details(world):
     assert "- Farmer-data tools may be available for this turn." in context
     assert "- Tool groups in this run: retrieval, booking, signed-in-farmer-data" in context
     assert built.message_history[1:3] == list(_PRIOR)
-    assert "action-first symptom" in _content(built.message_history[-1])
+    hints = _content(built.message_history[-1])
+    assert "action-first symptom" in hints
+    assert "search_documents" in hints, "#611: a symptom is searched before it is answered"
     assert world["trims"] == [dict(max_tokens=32_000, include_system_prompts=False, include_tool_calls=True)]
 
 
@@ -300,6 +309,55 @@ def test_an_anonymous_caller_gets_the_base_agent(world):
     assert built.deps.mobile is None and built.deps.signed_in is False
     assert "no registered mobile number" in built.deps.farmer_info
     assert "- Tool groups in this run: retrieval" in _content(built.message_history[0])
+
+
+@pytest.mark.parametrize("outcome, superseded", [
+    ("stale_request", True),
+    ("cancelled", False),
+    (None, False),
+    (RuntimeError("redis went away"), False),
+], ids=["newer_request", "hung_up", "current", "check_failed"])
+def test_a_booking_asks_the_turns_staleness_check(world, outcome, superseded):
+    """Only a newer request taking the call over stops a booking: a caller who
+    hung up still gets the visit they asked for."""
+    asked = []
+
+    async def is_stale(reason):
+        asked.append(reason)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    built, _ = _agent_input(_turn(), is_stale=is_stale)
+
+    assert asyncio.run(built.deps.superseded()) is superseded
+    assert asked == ["before_booking"]
+
+
+def test_a_booking_the_caller_never_heard_comes_before_their_words(world):
+    world["unheard"] = "**Not yet told to the caller:** ticket T1."
+
+    built, _ = _agent_input(_turn())
+
+    assert built.prompt == '**Not yet told to the caller:** ticket T1.\n\n**User:** "My cow has fever"'
+    assert world["unheard_asked"] == [("call-1", _PRIOR)]
+
+
+def test_a_saved_booking_note_is_not_read_back_as_the_callers_words():
+    """The note is saved with the caller's words; pretranslation's context and
+    the non-meaningful check read only the words."""
+    from app.voice.pretranslation import _pretranslation_context
+
+    def _history(prompt):
+        return [
+            ModelRequest(parts=[UserPromptPart(content=prompt)]),
+            ModelResponse(parts=[TextPart(content="It is booked, ticket T1.")]),
+        ]
+
+    noted = '**Not yet told to the caller:** ticket T1.\n\n**User:** "My cow has fever"'
+
+    assert _pretranslation_context(_history(noted)) == _pretranslation_context(_history('**User:** "My cow has fever"'))
+    assert bg._normalize_user_turn_for_non_meaningful(noted) == "My cow has fever"
 
 
 def test_an_unresolved_fetch_is_read_again_from_the_cache(world):
@@ -356,6 +414,15 @@ def test_per_query_hints_come_right_before_the_prompt(world):
     assert hints.startswith("Hints for the current user query:")
     assert "Voice answer mode: compact comparison" in hints
     assert built.message_history[1:-1] == list(_PRIOR)
+
+
+def test_a_follow_up_with_no_other_hint_is_told_to_look_its_fact_up(world):
+    """#611: follow-ups were answered from memory, "I don't know" with no search."""
+    built, _ = _agent_input(_turn(), query="yes")
+
+    hints = _content(built.message_history[-1])
+    assert hints.startswith("Hints for the current user query:")
+    assert "call a tool before you answer" in hints
 
 
 _ORPHANED = (
@@ -532,6 +599,15 @@ def test_an_answer_that_closes_the_call_is_followed_by_the_goodbye(world):
     assert built.closing_line(_closing("conversation_closing")) == " Goodbye."
     assert built.closing_line(_closing("in_progress")) is None
     assert built.closing_line([ModelResponse(parts=[TextPart(content="conversation_closing")])]) is None
+
+
+def test_a_heat_alert_call_ends_only_once_its_booking_is_confirmed(world):
+    built, _ = _agent_input(_turn())
+
+    assert built.closing_line([]) is None
+    built.deps.heat_alert_booked = True
+    assert built.closing_line([]) == " બુકિંગ થઈ ગયું છે, હવે હું કોલ પૂરો કરું છું. સમય આપવા બદલ આભાર. Goodbye."
+    assert built.closing_line(_closing("conversation_closing")).count("Goodbye.") == 1
 
 
 # ── through run_turn ────────────────────────────────────────────────────────

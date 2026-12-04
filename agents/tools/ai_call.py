@@ -1,7 +1,9 @@
 """
 Tool for booking an artificial insemination call for a farmer.
 """
+import asyncio
 import re
+import time
 
 import httpx
 from pydantic_ai import RunContext
@@ -11,13 +13,53 @@ from agents.deps import FarmerContext
 from app.config import settings
 from app.core.cache import cache, reserve, ReservationOutcome, release_reservation
 from agents.tools.beckn.operations import BecknNotSentError
-from agents.tools.models.ai_call import AISpecies
+from agents.tools.models.ai_call import AISpecies, BookingOutcome
 from agents.tools.models.union import any_union_banned_from_ai_calls, union_banned_message
 from agents.tools.telemetry import reason, report_tool
 from app.observability import record_api_result, start_observation
+from app.turn.external_writes import acts_externally
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
+
+
+class InteractiveBooking:
+    """One private intent per accepted model attempt; never sends a booking."""
+
+    def __init__(self):
+        self.request = None
+
+
+def _interactive_booking_available(deps) -> bool:
+    return (getattr(deps, "_booking_ui", None) is not None and deps.persona == "farmer"
+            and _has_farmer_profile(deps) and not any_union_banned_from_ai_calls(deps.farmer_unions))
+
+
+async def prepare_interactive_booking(ctx: RunContext[FarmerContext], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return tool_def if _interactive_booking_available(ctx.deps) else None
+
+
+async def request_ai_booking(ctx: RunContext[FarmerContext], species: AISpecies | None = None) -> str:
+    """Request AI visit pickers and confirmation; this does not book a visit.
+
+    Args:
+        ctx: Trusted signed-in farmer and interactive session context.
+        species: Cow or buffalo only when clearly specified for this booking; otherwise omit.
+    """
+    if not _interactive_booking_available(ctx.deps) or not await ctx.deps.ensure_in_scope():
+        return "Interactive AI booking is unavailable for this turn."
+    selector = getattr(ctx.deps, "_selector_ui", None)
+    if selector is not None and selector.request is not None:
+        return "A selector workflow is already staged. Request one workflow per turn."
+    if ctx.deps._milk_ui is not None and ctx.deps._milk_ui.request is not None:
+        return "A milk lookup is already staged. Request one workflow per turn."
+    intent = {"species": species.value if species else None}
+    ui = ctx.deps._booking_ui
+    if ui.request is not None and ui.request != intent:
+        return "An AI booking workflow is already staged. Do not replace it in this turn."
+    ui.request = intent
+    return "AI booking workflow requested. The backend will show technician selection, species if needed, and confirmation. No visit has been booked."
+
 
 # Redis key namespace for booking reservations. Deliberately NOT config: changing
 # it at runtime orphans every in-flight reservation, so a redeploy mid-booking
@@ -41,6 +83,25 @@ ALREADY_REQUESTED_MESSAGE = (
     "An artificial insemination call booking was already requested in this session.\n\n"
     "It may have gone through. If it did, you will get an SMS. If no SMS comes, please "
     "check with your society or try again later, so you do not get two visits."
+)
+# A second booking that waited on the session's earlier one, which then provably
+# did not book and released the session.
+EARLIER_ATTEMPT_FAILED_MESSAGE = (
+    "Artificial insemination call booking failed.\n\n"
+    "The booking request made a moment ago in this session did not go through, so no "
+    "visit was booked. You can try again."
+)
+# How long a repeat waits for the ticket of a booking still being made, and how
+# often it re-reads the reservation meanwhile. On prod (20 Oct - 6 Nov 2026) a
+# booking took 0.33 s at p50 and 1.44 s at p99.
+_INFLIGHT_WAIT_SECONDS = 3.0
+_INFLIGHT_POLL_SECONDS = 0.15
+# Put before the caller's words on the first turn after a booking whose reply
+# never reached them.
+UNHEARD_BOOKING_NOTE = (
+    "**Not yet told to the caller:** an artificial insemination visit was booked earlier "
+    "in this call for the {species}, ticket {ticket}. Start your reply by telling them it "
+    "is booked and the ticket number, then answer what they said. Do not book it again."
 )
 OUT_OF_SCOPE_MESSAGE = "This helpline only handles dairy farming and animal husbandry questions."
 
@@ -186,17 +247,30 @@ def _is_refused(exc: BaseException) -> bool:
 async def _already_booked_message(session_id: str, species_value: str, account: str) -> str:
     """What a second booking in the session is told.
 
-    Only a confirmed booking leaves its ticket on the reservation. Without one,
-    the earlier booking is still in flight or was never confirmed, and may or may
-    not have booked the visit, so the farmer is not told it is active. A repeat
-    for the same farmer record and species gets that booking's ticket back; a
+    Only a confirmed booking leaves its ticket on the reservation. A repeat for
+    the same farmer record and species gets that booking's ticket back; a
     request for another animal is told nothing new was booked.
+
+    A bare reservation (``True``) means the earlier booking is still being made,
+    usually by a request that a newer one has taken over, whose reply will not
+    be heard. So the repeat waits for the ticket instead of answering at once
+    that the booking may have gone through.
     """
-    try:
-        marker = await cache.get(session_id, namespace=AI_CALL_CACHE_NAMESPACE)
-    except Exception as e:
-        logger.warning("Failed to read AI call reservation: %s", e)
-        marker = None
+    deadline = time.monotonic() + _INFLIGHT_WAIT_SECONDS
+    while True:
+        try:
+            marker = await cache.get(session_id, namespace=AI_CALL_CACHE_NAMESPACE)
+        except Exception as e:
+            logger.warning("Failed to read AI call reservation: %s", e)
+            return ALREADY_REQUESTED_MESSAGE
+        if marker is not True or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(_INFLIGHT_POLL_SECONDS)
+
+    if marker is None:
+        # The reservation existed when this repeat was turned away, so the
+        # earlier booking released it: that one provably did not book.
+        return EARLIER_ATTEMPT_FAILED_MESSAGE
     if isinstance(marker, dict) and marker.get("ticket"):
         booked_species = marker.get("species")
         booked_account = marker.get("account")
@@ -207,7 +281,44 @@ async def _already_booked_message(session_id: str, species_value: str, account: 
                 booked_species=booked_species, ticket=marker["ticket"]
             )
         return ALREADY_BOOKED_MESSAGE.format(ticket=marker["ticket"])
+    # Still in flight after the wait, or settled without a ticket.
     return ALREADY_REQUESTED_MESSAGE
+
+
+async def unheard_booking_note(session_id: str | None, history) -> str | None:
+    """The call's booking, when no reply that reached the caller has told it.
+
+    A request that a newer one takes over is neither heard nor saved to the
+    call's history, but a booking it made stands. Its ticket is on the
+    reservation; a turn that was heard and told it, through the booking tool or
+    this note, has the ticket in the history.
+    """
+    if not session_id:
+        return None
+    try:
+        marker = await cache.get(session_id, namespace=AI_CALL_CACHE_NAMESPACE)
+    except Exception as e:
+        logger.warning("Failed to read AI call reservation: %s", e)
+        return None
+    ticket = marker.get("ticket") if isinstance(marker, dict) else None
+    if not ticket:
+        return None
+    # The ticket on its own: a short one inside a farmer code or a phone number
+    # was not told.
+    told = re.compile(rf"(?<![0-9A-Za-z]){re.escape(str(ticket))}(?![0-9A-Za-z])")
+    if any(told.search(str(message)) for message in history):
+        return None
+    return UNHEARD_BOOKING_NOTE.format(species=marker.get("species"), ticket=ticket)
+
+
+async def session_booking_confirmed(session_id: str) -> bool:
+    """A confirmed ticket sits on this session's reservation (see above)."""
+    try:
+        marker = await cache.get(session_id, namespace=AI_CALL_CACHE_NAMESPACE)
+    except Exception as e:
+        logger.warning("Failed to read AI call reservation: %s", e)
+        return False
+    return isinstance(marker, dict) and bool(marker.get("ticket"))
 
 
 async def _mark_session_booked(
@@ -217,7 +328,11 @@ async def _mark_session_booked(
     account: str,
     guard: bool | None = None,
 ) -> None:
-    """Mark this session as booked so a re-run (or retry) does not double-book."""
+    """Mark this session as booked so a re-run (or retry) does not double-book.
+
+    With no ticket when the booking may have gone through but was not
+    confirmed: the session stays held, and a repeat stops waiting for a ticket.
+    """
     if guard is None:
         guard = settings.ai_call_booking_guard_enabled
     if guard and session_id:
@@ -249,6 +364,8 @@ async def prepare_create_ai_call(
     _CODE_PATTERN), so the tool is withheld from the schema instead and the
     prompt tells the agent booking is unavailable.
     """
+    if getattr(ctx.deps, "_booking_ui", None) is not None:
+        return None
     if _has_farmer_profile(ctx.deps):
         return tool_def
     logger.info(
@@ -258,6 +375,7 @@ async def prepare_create_ai_call(
     return None
 
 
+@acts_externally  # books an AI technician visit
 async def create_ai_call(
     ctx: RunContext[FarmerContext],
     union_code: str,
@@ -289,6 +407,8 @@ async def create_ai_call(
         str: Formatted result with assigned AIT details and ticket number,
              or a message if booking fails.
     """
+    if getattr(ctx.deps, "_booking_ui", None) is not None:
+        return "Use request_ai_booking. Interactive bookings require picker selection and confirmation."
     session_id = ctx.deps.session_id if ctx and ctx.deps else None
     tool_call_id = getattr(ctx, "tool_call_id", None)
     logger.info(
@@ -313,10 +433,10 @@ async def create_ai_call(
     #
     # Both protections below run before the Beckn booking operation.
 
-    # A booking is IRREVERSIBLE, so block on the moderation verdict before writing.
-    # On the voice path moderation runs concurrently with the agent; this refuses
-    # the booking if the query was rejected. No-op on the chat path (no moderation
-    # task attached → returns True), so chat behaviour is unchanged.
+    # On the voice path moderation runs concurrently with the agent, so wait for its
+    # verdict before writing: a query it rejected never books. A turn it could not
+    # check (failed open) still books, logged by ensure_in_scope. On chat a rejected
+    # query never reaches the agent, so this passes there.
     if not await ctx.deps.ensure_in_scope():
         logger.info("AI call blocked: query failed moderation; session=%s", session_id)
         return OUT_OF_SCOPE_MESSAGE
@@ -349,8 +469,8 @@ async def create_ai_call(
     invalid_field = _invalid_booking_identifier(union_code, society_code, farmer_code, user_id)
     if invalid_field is not None:
         logger.warning(
-            "AI call blocked: invalid %s; session=%s union=%s society=%s farmer=%s user_id=%s",
-            invalid_field, session_id, union_code, society_code, farmer_code, user_id,
+            "AI call blocked: invalid %s; union=%s society=%s",
+            invalid_field, union_code, society_code,
         )
         report_tool("error", f"invalid {invalid_field}")
         return INVALID_IDENTIFIERS_MESSAGE
@@ -437,6 +557,25 @@ async def _book_via_network(
     guard: bool | None = None,
     heat_alert_event_id: str | None = None,
 ) -> str:
+    result = await book_ai_call_result(
+        union_code, society_code, farmer_code, user_id, species, session_id,
+        _ai_tool_input, tool_call_id, guard, heat_alert_event_id,
+    )
+    return result.message
+
+
+async def book_ai_call_result(
+    union_code: str,
+    society_code: str,
+    farmer_code: str,
+    user_id: str,
+    species: AISpecies,
+    session_id: str | None,
+    _ai_tool_input: dict,
+    tool_call_id: str | None = None,
+    guard: bool | None = None,
+    heat_alert_event_id: str | None = None,
+) -> BookingOutcome:
     """Book via the Amul Beckn network with moderation and idempotency guards.
 
     ``guard`` overrides AI_CALL_BOOKING_GUARD_ENABLED. Voice passes True: it
@@ -456,7 +595,7 @@ async def _book_via_network(
     # Atomic reservation immediately before the irreversible write.
     _allowed, _owned = await _reserve_booking_slot(session_id, guard)
     if not _allowed:
-        return await _already_booked_message(session_id, species.value, account)
+        return BookingOutcome(status="already_requested", message=await _already_booked_message(session_id, species.value, account))
 
     # The booking as an API step (turn.v1's "<api name>" SPAN): ok out, level ERROR
     # with the reason when the visit was not booked.
@@ -483,11 +622,10 @@ async def _book_via_network(
             if _owned and (pre_send or refused):
                 await release_reservation(session_id, AI_CALL_CACHE_NAMESPACE)
             logger.warning(
-                "Network AI call errored for union=%s society=%s farmer=%s species=%s "
+                "Network AI call errored for union=%s society=%s species=%s "
                 "pre_send=%s refused=%s reservation=%s: %r",
                 union_code,
                 society_code,
-                farmer_code,
                 species.value,
                 pre_send,
                 refused,
@@ -503,6 +641,8 @@ async def _book_via_network(
                 # deliberate — a possible ~30-minute lockout is preferable to a
                 # possible duplicate visit and duplicate SMS.
                 failure_message = UNCONFIRMED_MESSAGE
+                if _owned:
+                    await _mark_session_booked(session_id, None, species.value, account, guard)
             record_api_result(
                 ai_tool_obs,
                 ok=False,
@@ -512,7 +652,7 @@ async def _book_via_network(
                 message=failure_message,
             )
             report_tool("error" if refused else "unavailable", f"booking request: {reason(e)}")
-            return failure_message
+            return BookingOutcome(status="not_sent" if pre_send else "rejected" if refused else "unconfirmed", message=failure_message)
 
         if not result.ok:
             # Release only on an authoritative "I did not book": a NACK, or the
@@ -521,12 +661,13 @@ async def _book_via_network(
             # the reservation, same rule as the ambiguous exceptions above.
             if _owned and result.authoritative_no_booking:
                 await release_reservation(session_id, AI_CALL_CACHE_NAMESPACE)
+            elif _owned:
+                await _mark_session_booked(session_id, None, species.value, account, guard)
             logger.info(
-                "Network AI call failed for union=%s society=%s farmer=%s species=%s "
+                "Network AI call failed for union=%s society=%s species=%s "
                 "authoritative=%s reservation=%s",
                 union_code,
                 society_code,
-                farmer_code,
                 species.value,
                 result.authoritative_no_booking,
                 "released" if (_owned and result.authoritative_no_booking) else "held",
@@ -543,7 +684,7 @@ async def _book_via_network(
                 message=result.message,
             )
             report_tool("error" if result.authoritative_no_booking else "unavailable", result.message)
-            return told
+            return BookingOutcome(status="rejected" if result.authoritative_no_booking else "unconfirmed", message=told)
 
         # Mark this session as booked so a re-run (or retry) does not double-book.
         await _mark_session_booked(session_id, result.ticket, species.value, account, guard)
@@ -553,12 +694,11 @@ async def _book_via_network(
             await mark_booked(heat_alert_event_id)
 
         logger.info(
-            "Network AI call succeeded for union=%s society=%s farmer=%s species=%s ticket=%s",
+            "Network AI call succeeded for union=%s society=%s species=%s ticket=%s",
             union_code,
             society_code,
-            farmer_code,
             species.value,
             result.ticket,
         )
         record_api_result(ai_tool_obs, ok=True, ticket_number=result.ticket, message=result.message)
-        return result.message
+        return BookingOutcome(status="confirmed", message=result.message, ticket=result.ticket)

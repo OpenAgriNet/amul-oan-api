@@ -23,6 +23,7 @@ import random
 import time
 
 import anyio
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cached_property
@@ -39,6 +40,7 @@ from app.llm_core.config_model import (
 )
 from app.llm_core.factory import build_handle
 from app.llm_core import health
+from app.llm_core.thinking import ThinkingFilter, strip_thinking_from_messages
 from helpers.utils import get_logger
 
 logger = get_logger(__name__)
@@ -192,6 +194,24 @@ class ExecutionTarget:
     def ttft(self) -> Optional[float]:
         return self.tier.ttft_ms / 1000.0 if self.tier.ttft_ms is not None else None
 
+    def max_output_tokens(self, default: Optional[int]) -> Optional[int]:
+        """The output cap of a call this tier serves: the tier's ``max_output_tokens``,
+        else the call site's ``default`` (None: the call sends no cap)."""
+        cap = self.tier.max_output_tokens
+        return default if cap is None else cap
+
+    def agent_settings(self, ceiling: Optional[int] = None) -> dict[str, Any]:
+        """Run kwargs that put this tier's cap on a pydantic-ai agent run, as the
+        run's ``max_tokens`` (run settings override the agent's own). Empty when the
+        tier sets no cap, so the agent's own ``max_tokens`` applies as before.
+        ``ceiling`` is a limit of the caller's own that the cap never exceeds."""
+        cap = self.tier.max_output_tokens
+        if cap is None:
+            return {}
+        if ceiling is not None:
+            cap = min(cap, ceiling)
+        return {"model_settings": {"max_tokens": cap}}
+
     @property
     def admission(self) -> AdmissionPolicy:
         if self.tier.admission is not AdmissionPolicy.AUTO:
@@ -224,6 +244,7 @@ class FallbackEvent:
     latency_ms: int
     fell_back: bool
     committed: bool = False
+    surface: Optional[str] = None
 
 
 def emit(event: FallbackEvent) -> None:
@@ -236,7 +257,7 @@ def emit(event: FallbackEvent) -> None:
     ops metrics; revisit if a fallback event type is added there."""
     reason_value = event.reason.value
     from app import metrics
-    metrics.record_fallback(event.pipeline, reason_value, event.fell_back, event.committed)
+    metrics.record_fallback(event.pipeline, reason_value, event.fell_back, event.committed, event.surface)
 
     logger.warning(
         "oss_fallback pipeline=%s reason=%s fell_back=%s from=%s to=%s "
@@ -414,6 +435,7 @@ async def execute_with_fallback(
     run: Callable[[ExecutionTarget], Awaitable[Any]],
     chain: list[ExecutionTarget],
     trace_state: Any = None,
+    surface: Optional[str] = None,
 ) -> Any:
     """Run ``run(attempt)`` against each tier of the chain, falling back on a
     classified infrastructure failure and recording every failure via ``emit``.
@@ -456,6 +478,7 @@ async def execute_with_fallback(
                     emit(
                         FallbackEvent(
                             pipeline=pipeline,
+                            surface=surface,
                             session_id=session_id,
                             from_variant=attempt.route,
                             to_variant=chain[i + 1].route if will_fall_back else None,
@@ -483,7 +506,7 @@ async def execute_with_fallback(
                     health.record_success(attempt.endpoint)
                     _record_served(step, attempt, i, trace_state)
                     from app import metrics
-                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name)
+                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name, surface)
                     return result
                 finally:
                     if acquired:
@@ -499,6 +522,17 @@ async def execute_with_fallback(
         # record_success/record_failure breaker transitions above.
         for _tier in chain:
             health.release_probe(_tier.endpoint)
+
+
+#: Running ``_attempt_events`` drain tasks; see its docstring.
+_DRAINS: set[asyncio.Task] = set()
+
+
+async def _aclose(iterator: Any) -> None:
+    """Close an async iterator now, in this task, if it can be closed."""
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is not None:
+        await aclose()
 
 
 async def _attempt_events(
@@ -526,22 +560,44 @@ async def _attempt_events(
 
     The event is returned unchanged, including ``AGENT_ACTIVITY``. The common
     walker owns commit state and decides whether an event is externally visible.
+
+    The queue is unbounded: it holds at most one answer (a few KB), so the
+    model is read at its own speed and its request and pooled connection are
+    released when it finishes, not when the slowest caller (a sentence-batch
+    translation) has caught up.
+
+    ``_drain`` closes ``source`` itself, in its own task, however it ends.
+    ``async for`` does not close the iterator it leaves, and when the queue
+    was bounded a cancel usually landed while ``_drain`` waited on
+    ``queue.put``, outside ``source``. ``source`` was then left suspended with
+    its HTTP response open, for the garbage collector to close in another
+    task, which fails inside pydantic-ai (cancel scope and context token
+    errors): the response was never closed and its pooled connection stayed
+    checked out for the life of the process. ``_DRAINS`` keeps the task
+    reachable, so a caller that drops this generator unclosed cannot send
+    ``source`` to the collector with it; collecting this generator cancels the
+    task, which then closes ``source`` itself.
     """
-    queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+    queue: asyncio.Queue = asyncio.Queue()
     _CHUNK, _END, _ERR = 0, 1, 2
 
     async def _drain() -> None:
+        items = aiter(source)
         try:
-            async for item in source:
+            async for item in items:
                 await queue.put((_CHUNK, item))
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # forward pre-/mid-stream failures to the consumer
             await queue.put((_ERR, exc))
             return
+        finally:
+            await _aclose(items)
         await queue.put((_END, None))
 
     task = asyncio.create_task(_drain())
+    _DRAINS.add(task)
+    task.add_done_callback(_DRAINS.discard)
     try:
         deadline = attempt.ttft if attempt.ttft is not None else attempt.timeout
         try:
@@ -563,14 +619,20 @@ async def _attempt_events(
             kind, val = await queue.get()
     finally:
         # Single-task teardown: cancelling _drain unwinds run_stream's scope in its
-        # OWN task (incl. agen.aclose via the async-for cleanup). The consumer never
+        # OWN task (its finally closes ``source`` there). The consumer never
         # entered an anyio scope, so an outer aclose (disconnect) is safe.
+        # ``asyncio.wait`` rather than ``await task``: awaiting a task forwards any
+        # further cancel of this consumer into it, and an anyio scope cancel (how
+        # Starlette ends a streaming response on disconnect) re-cancels every loop
+        # step, which would interrupt ``_drain`` closing ``source`` and leak the
+        # connection. ``_DRAINS`` keeps the task alive if we stop waiting.
         if not task.done():
             task.cancel()
-        try:
-            await task
-        except BaseException:
-            pass
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # retrieved; _drain forwards real failures via the queue
+
+
 async def stream_with_fallback(
     *,
     step: Step,
@@ -578,6 +640,7 @@ async def stream_with_fallback(
     make_stream: Callable[[ExecutionTarget], AsyncIterator[Any]],
     chain: list[ExecutionTarget],
     trace_state: Any = None,
+    surface: Optional[str] = None,
 ) -> AsyncIterator[Any]:
     """Stream a chain tier with *first-token commit* semantics.
 
@@ -610,17 +673,20 @@ async def stream_with_fallback(
                 try:
                     if sem is not None:
                         acquired = await _acquire_managed_slot(sem)
-                    async for chunk in _attempt_events(attempt, make_stream(attempt)):
-                        if not committed:
-                            _record_committed(step, attempt, trace_state)
-                        committed = True
-                        if chunk is not AGENT_ACTIVITY:
-                            yield chunk
+                    # aclosing: a caller that closes this stream closes the attempt
+                    # now, which cancels its drain task and so closes the response.
+                    async with aclosing(_attempt_events(attempt, make_stream(attempt))) as events:
+                        async for chunk in events:
+                            if not committed:
+                                _record_committed(step, attempt, trace_state)
+                            committed = True
+                            if chunk is not AGENT_ACTIVITY:
+                                yield chunk
                     # Clean stream finish resets the breaker for this endpoint (P2).
                     health.record_success(attempt.endpoint)
                     _record_served(step, attempt, i, trace_state)
                     from app import metrics
-                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name)
+                    metrics.record_served(pipeline, attempt.kind, attempt.provider, attempt.model_name, surface)
                     return  # stream finished cleanly
                 except asyncio.CancelledError:
                     raise
@@ -631,6 +697,7 @@ async def stream_with_fallback(
                         emit(
                             FallbackEvent(
                                 pipeline=pipeline,
+                                surface=surface,
                                 session_id=session_id,
                                 from_variant=attempt.route,
                                 to_variant=None,
@@ -655,6 +722,7 @@ async def stream_with_fallback(
                     emit(
                         FallbackEvent(
                             pipeline=pipeline,
+                            surface=surface,
                             session_id=session_id,
                             from_variant=attempt.route,
                             to_variant=chain[i + 1].route if will_fall_back else None,
@@ -802,7 +870,7 @@ class ExecutionContext:
         from app import metrics
 
         metrics.record_served(
-            step.value, target.kind, target.provider, target.model_name
+            step.value, target.kind, target.provider, target.model_name, self.surface
         )
 
     async def run_adapter(
@@ -823,12 +891,15 @@ class ExecutionContext:
             run=invoke,
             chain=await self._chain(step, client_kind),
             trace_state=self._trace_state,
+            surface=self.surface,
         )
 
     async def run(self, step: Step, agent: Any, prompt: str, **run_kwargs: Any) -> Any:
         return await self.run_adapter(
             step,
-            lambda target: agent.run(prompt, model=target.handle, **run_kwargs),
+            lambda target: agent.run(
+                prompt, model=target.handle, **target.agent_settings(), **run_kwargs
+            ),
         )
 
     async def stream_adapter(
@@ -839,22 +910,28 @@ class ExecutionContext:
         if not self.config.fallback_enabled:
             target = self._target(step, self._step_plan(step).tiers[0])
             committed = False
-            async for chunk in make_stream(target):
-                if not committed:
-                    committed = True
-                    _record_committed(step, target, self._trace_state)
-                if chunk is not AGENT_ACTIVITY:
-                    yield chunk
+            chunks = aiter(make_stream(target))
+            try:
+                async for chunk in chunks:
+                    if not committed:
+                        committed = True
+                        _record_committed(step, target, self._trace_state)
+                    if chunk is not AGENT_ACTIVITY:
+                        yield chunk
+            finally:
+                await _aclose(chunks)
             self._record_direct_success(step, target)
             return
-        async for chunk in stream_with_fallback(
+        async with aclosing(stream_with_fallback(
             step=step,
             session_id=self.session_id[:200],
             make_stream=make_stream,
             chain=await self._chain(step),
             trace_state=self._trace_state,
-        ):
-            yield chunk
+            surface=self.surface,
+        )) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     async def stream(
         self,
@@ -865,37 +942,65 @@ class ExecutionContext:
         deps: Any,
         new_messages: list,
         usage_limits: Any = None,
+        max_output_ceiling: Optional[int] = None,
     ) -> AsyncIterator[str]:
-        """Stream Agent text, committing on its first model activity event."""
+        """Stream Agent text, committing on its first model activity event.
+
+        Gemma's thinking markers are taken out of the text, as it streams and
+        as it is saved to the history (#612). Each attempt runs with its own
+        tier's output cap (``max_output_ceiling`` bounds it: the doctor
+        persona's limit)."""
 
         async def raw(tier: ExecutionTarget) -> AsyncIterator[Any]:
             activity_signaled = False
-            async with agent.iter(
-                user_prompt=prompt,
-                message_history=message_history,
-                deps=deps,
-                usage_limits=usage_limits,
-                model=tier.handle,
-            ) as agent_run:
-                async for node in agent_run:
-                    if type(node).__name__ != "ModelRequestNode":
-                        continue
-                    async with node.stream(agent_run.ctx) as request_stream:
-                        async for event in request_stream:
-                            if not activity_signaled:
-                                activity_signaled = True
-                                yield AGENT_ACTIVITY
-                            event_type = type(event).__name__
-                            if event_type == "PartStartEvent" and type(event.part).__name__ == "TextPart":
-                                if event.part.content:
-                                    yield event.part.content
-                            elif event_type == "PartDeltaEvent" and type(event.delta).__name__ == "TextPartDelta":
-                                if event.delta.content_delta:
-                                    yield event.delta.content_delta
-                new_messages.extend(agent_run.result.new_messages())
+            staged_ui = [ui for name in ("_milk_ui", "_booking_ui", "_selector_ui") if (ui := getattr(deps, name, None)) is not None]
+            for ui in staged_ui:
+                ui.request = None
+            completed = False
+            try:
+                async with agent.iter(
+                    user_prompt=prompt,
+                    message_history=message_history,
+                    deps=deps,
+                    usage_limits=usage_limits,
+                    model=tier.handle,
+                    **tier.agent_settings(max_output_ceiling),
+                ) as agent_run:
+                    async for node in agent_run:
+                        if type(node).__name__ != "ModelRequestNode":
+                            continue
+                        # One model response: a block it leaves open ends with it.
+                        thinking = ThinkingFilter()
+                        async with node.stream(agent_run.ctx) as request_stream:
+                            async for event in request_stream:
+                                if not activity_signaled:
+                                    activity_signaled = True
+                                    yield AGENT_ACTIVITY
+                                event_type = type(event).__name__
+                                text = None
+                                if event_type == "PartStartEvent" and type(event.part).__name__ == "TextPart":
+                                    text = event.part.content
+                                elif event_type == "PartDeltaEvent" and type(event.delta).__name__ == "TextPartDelta":
+                                    text = event.delta.content_delta
+                                if text:
+                                    text = thinking.feed(text)
+                                    if text:
+                                        yield text
+                        rest = thinking.flush()
+                        if rest:
+                            yield rest
+                    result_messages = agent_run.result.new_messages()
+                    strip_thinking_from_messages(result_messages)
+                    new_messages.extend(result_messages)
+                completed = True
+            finally:
+                if not completed:
+                    for ui in staged_ui:
+                        ui.request = None
 
-        async for chunk in self.stream_adapter(Step.AGENT, raw):
-            yield chunk
+        async with aclosing(self.stream_adapter(Step.AGENT, raw)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
 
 async def context(session_id: str, surface: str = "chat") -> ExecutionContext:

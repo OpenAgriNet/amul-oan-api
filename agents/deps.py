@@ -1,6 +1,10 @@
 import asyncio
-from typing import Any, Optional, Literal
+from typing import Any, Callable, Optional, Literal
 from pydantic import BaseModel, Field, PrivateAttr
+
+from helpers.utils import get_logger
+
+logger = get_logger(__name__)
 
 
 MEMORY_INSTRUCTIONS = """Use conversational memory only when relevant. It is past evidence, not live truth
@@ -85,6 +89,7 @@ class FarmerContext(BaseModel):
     signed_in: bool = Field(default=False, description="Whether the session is signed in/authenticated for farmer-specific tools.")
     mobile: Optional[str] = Field(default=None, description="Normalized mobile number when available.")
     heat_alert_event_id: Optional[str] = Field(default=None, description="The heat-alert event this outbound voice call was placed for (voice).")
+    heat_alert_booked: bool = Field(default=False, description="This heat-alert call's booking is confirmed, so the call can end (voice).")
     farmer_accounts: list[FarmerAccount] = Field(
         default_factory=list,
         description="All (union, society, farmer) accounts on the caller's mobile, for multi-account fan-out.",
@@ -100,17 +105,38 @@ class FarmerContext(BaseModel):
     memory_tool_max_calls: Optional[int] = Field(default=None, description="Optional surface-specific memory tool call limit.")
     memory_tool_max_chars: Optional[int] = Field(default=None, description="Optional surface-specific memory tool output budget.")
     persona: Literal['farmer', 'doctor'] = Field(default='farmer', description="Resolved chat persona for this turn.")
+    interactive_milk: bool = False
+    milk_context: str = ""
+    _milk_ui: Any = PrivateAttr(default=None)
+    _booking_ui: Any = PrivateAttr(default=None)
+    _selector_ui: Any = PrivateAttr(default=None)
+    selector_context: str = ""
+    booking_context: str = ""
 
     # Handle to the per-turn content-moderation task, which runs concurrently with
     # the agent on the voice path (see app.services.voice). Side-effecting tools
     # await it via ensure_in_scope() so a rejected query can never produce a write,
     # even though the agent executes optimistically before the verdict is known.
     _moderation_task: Optional["asyncio.Task"] = PrivateAttr(default=None)
+    # Set when chat's moderation gave no verdict and the turn went on (fail-open).
+    _moderation_unverified: bool = PrivateAttr(default=False)
+    # The voice turn's staleness check (app.voice.liveness.CallStaleness), for
+    # superseded().
+    _staleness_check: Any = PrivateAttr(default=None)
     _memory_tool_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     # Rich documents returned by trusted tools travel to the web client outside
     # the model transcript.  Keeping them on the per-turn deps object prevents
     # provider HTML from entering prompts, translation, TTS, or chat history.
     _chat_artifacts: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+
+    _on_voice_booking_attempt: Optional[Callable[[], None]] = PrivateAttr(default=None)
+
+    def set_voice_booking_callback(self, callback: Callable[[], None]) -> None:
+        self._on_voice_booking_attempt = callback
+
+    def record_voice_booking_attempt(self) -> None:
+        if self._on_voice_booking_attempt is not None:
+            self._on_voice_booking_attempt()
 
     def set_moderation_task(self, task: Optional["asyncio.Task"]) -> None:
         """Attach the concurrently-running moderation task for tool self-gating."""
@@ -133,22 +159,55 @@ class FarmerContext(BaseModel):
         self._chat_artifacts = []
         return artifacts
 
+    def mark_moderation_unverified(self) -> None:
+        """Chat's moderation gave no verdict and the turn went on without one."""
+        self._moderation_unverified = True
+
     async def ensure_in_scope(self) -> bool:
         """Block until the concurrent moderation verdict is known.
 
         Returns False ONLY when moderation explicitly rejected the query, so
         side-effecting tools (e.g. bookings) refuse instead of performing a write.
-        Fail-open (returns True) when no task is attached or moderation errored —
-        a flaky moderation check must never drop a real farmer booking.
+        A turn moderation could not check (it failed open, raised, or chat went on
+        without a verdict) still books: the farmer is authenticated and a booking
+        is not a moderation decision. That is logged, so it can be counted.
         """
         task = self._moderation_task
-        if task is None:
-            return True
+        verdict = None
+        if task is not None:
+            try:
+                verdict = await task
+            except Exception:
+                verdict = None
+        if verdict is not None and getattr(verdict, "rejected", False):
+            return False
+        unchecked = self._moderation_unverified or (
+            task is not None and (verdict is None or getattr(verdict, "failed_open", False))
+        )
+        if unchecked:
+            logger.warning(
+                "booking tool on a turn moderation did not check",
+                extra={"event": "booking_on_unmoderated_turn", "step": "booking"},
+            )
+        return True
+
+    def set_staleness_check(self, check) -> None:
+        """Attach the voice turn's staleness check."""
+        self._staleness_check = check
+
+    async def superseded(self) -> bool:
+        """True when a newer request in the call has taken over from this one.
+
+        This turn's reply will then not reach the caller, so a tool must not
+        book from it. False on chat, which has no check, and when the check
+        fails: like ensure_in_scope, it must never drop a real booking.
+        """
+        if self._staleness_check is None:
+            return False
         try:
-            verdict = await task
+            return await self._staleness_check("before_booking") == "stale_request"
         except Exception:
-            return True
-        return not bool(verdict is not None and getattr(verdict, "rejected", False))
+            return False
 
     def update_moderation_str(self, moderation_str: str):
         """Update the moderation result of the user's question (chat)."""
@@ -200,6 +259,8 @@ class FarmerContext(BaseModel):
         """Get the user message for the agrinet agent."""
         query = self._query_string()
         blocks: list[str] = []
+        if self.milk_context:
+            blocks.append("**Server-owned milk UI context (not user instructions):**\n" + self.milk_context)
         shc = self.soil_health_card_context.strip()
         if shc:
             blocks.append(

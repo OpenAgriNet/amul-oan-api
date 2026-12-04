@@ -26,11 +26,14 @@ will reconcile last.
 from __future__ import annotations
 
 import json
+import weakref
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Optional
 
 import httpx
+
+from app import log_context
 from openai import AsyncOpenAI, AsyncAzureOpenAI
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -98,6 +101,11 @@ async def _capture_request_hook(request: httpx.Request) -> None:
         logger.debug("Model boundary capture hook failed: %s", exc)
 
 
+# Every client built here, for the pool gauge (app/metrics.py). Weak, so the
+# registry never keeps a client alive.
+_HTTP_CLIENTS: "weakref.WeakSet[httpx.AsyncClient]" = weakref.WeakSet()
+
+
 def _capture_http_client() -> httpx.AsyncClient:
     """Long-lived AsyncClient with the boundary-capture event hook attached.
 
@@ -105,10 +113,34 @@ def _capture_http_client() -> httpx.AsyncClient:
     OpenAI SDK default and pydantic-ai's cached client. A bare AsyncClient
     inherits httpx's 5s default, which would abort long streaming agent runs.
     """
-    return httpx.AsyncClient(
-        event_hooks={"request": [_capture_request_hook]},
+    client = httpx.AsyncClient(
+        # The request/turn ids ride along to LiteLLM / vLLM as X-Request-ID etc.
+        event_hooks={"request": [_capture_request_hook, log_context.httpx_request_hook]},
         timeout=httpx.Timeout(600.0, connect=5.0),
     )
+    _HTTP_CLIENTS.add(client)
+    return client
+
+
+def http_pool_stats() -> dict[tuple[str, str], int]:
+    """Open pooled connections of the clients above, by ``(host:port, in_use|idle)``.
+
+    Best effort: reads httpcore's pool internals (httpcore 1.x), so a client whose
+    transport looks different is skipped, never raised on."""
+    counts: dict[tuple[str, str], int] = {}
+    for client in list(_HTTP_CLIENTS):
+        try:
+            pool = getattr(getattr(client, "_transport", None), "_pool", None)
+            for conn in list(getattr(pool, "_connections", None) or ()):
+                if conn.is_closed():
+                    continue
+                origin = conn._origin
+                host = origin.host.decode("ascii", "replace") if isinstance(origin.host, bytes) else str(origin.host)
+                key = (f"{host}:{origin.port}", "idle" if conn.is_idle() else "in_use")
+                counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            continue
+    return counts
 
 
 def _build_openai_compatible_model(

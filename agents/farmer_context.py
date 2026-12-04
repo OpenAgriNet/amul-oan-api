@@ -2,10 +2,12 @@ import asyncio
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Awaitable, Callable, TypeVar
 
 from agents.tools.farmer import normalize_phone_to_mobile
 from agents.tools.beckn.amul import (
+    animal_cache_entries,
     fetch_authenticated_farmers,
     fetch_animal_profile,
     fetch_banas_visits,
@@ -32,13 +34,21 @@ from agents.tools.models.union import (
     canonical_union_name,
     is_ai_call_banned_union,
 )
+from agents.tools.response_cache import prefetched
 from agents.tools.telemetry import reason
 from app.observability import get_langfuse_client
+import logging
+
+from app.logging_setup import log_every
 from helpers.utils import get_logger
 
 
 logger = get_logger(__name__)
 _LookupResult = TypeVar("_LookupResult")
+
+# Banas operated visits rendered into the chat prompt (amul-oan-api#651).
+MAX_VISITS_PER_ANIMAL = 3
+MAX_VISITS_TOTAL = 40
 
 # The farmer_context step (amul-telemetry telemetry/turn.v1.yaml): one per built
 # context, with how many of each provider's lookups answered (amul.<provider>_ok)
@@ -277,7 +287,11 @@ async def _get_ai_technicians_for_farmer(
             force_refresh=force_refresh,
         )
     except Exception as exc:
-        logger.warning("AI technician Beckn lookup failed: %s", exc)
+        log_every(
+            logger, logging.WARNING, "ai_technician_beckn_lookup_failed", 300.0,
+            "AI technician Beckn lookup failed: %s", exc,
+            extra={"event": "ai_technician_lookup_failed", "step": "farmer_context", "error_type": type(exc).__name__},
+        )
         _record_lookup("ai_technicians", reason(exc))
         return None, "AI technician details could not be fetched right now."
     if technicians is None:
@@ -436,19 +450,47 @@ async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) ->
         f"- **Requested mobile number:** `{mobile}`",
         f"- **Matched farmer records:** {len(farmers)}",
     ]
+    header_end = len(lines)
     # Union scheme discovery is already an on_search tool in network mode.
     # Do not bypass the BPP by preloading the same Redis catalog directly into
     # context; the agent fetches it only when the farmer actually asks.
 
     technician_sections = await _ai_technician_sections(farmers)
+    farmer_animals: list[list[tuple[Any, ...]]] = []
+    # One MGET for every tag's cached records, instead of a GET per record
+    # fanned out across pooled connections. Cache misses still fetch per tag.
+    async with prefetched(_animal_cache_entries(farmers)):
+        for farmer in farmers:
+            tags = farmer.animal_tags or []
+            canonical_union = canonical_union_name(farmer.union_name)
+            include_banas_visit = canonical_union == UnionName.BANAS.value
+            include_cvcc_health = canonical_union == UnionName.KAIRA.value
+            animal_contexts = await asyncio.gather(
+                *(
+                    _get_animal_context_bundle(
+                        tag,
+                        include_banas_visit,
+                        include_cvcc_health,
+                        farmer.union_name,
+                        farmer.union_code,
+                    )
+                    for tag in tags
+                )
+            )
+            farmer_animals.append(list(animal_contexts))
+
+    # Visits are capped across ALL records on the mobile: rendering every visit
+    # overflowed Gemma's context (amul-oan-api#651).
+    all_visits = [visits for animals in farmer_animals for _, _, visits, _ in animals]
+    kept_visits = iter(_recent_visits(all_visits))
+    total_visits = sum(len(visits or []) for visits in all_visits)
+    shown_visits = 0
+
     for index, farmer in enumerate(farmers, start=1):
         _append_farmer_markdown(lines, farmer, index)
         lines.extend(technician_sections[index - 1])
 
         tags = farmer.animal_tags or []
-        canonical_union = canonical_union_name(farmer.union_name)
-        include_banas_visit = canonical_union == UnionName.BANAS.value
-        include_cvcc_health = canonical_union == UnionName.KAIRA.value
         lines.append("")
         lines.append("### Animal tags")
         if not tags:
@@ -456,20 +498,25 @@ async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) ->
             continue
 
         lines.append(f"- **Animal tags:** {', '.join(tags)}")
-        animal_contexts = await asyncio.gather(
-            *(
-                _get_animal_context_bundle(
-                    tag,
-                    include_banas_visit,
-                    include_cvcc_health,
-                    farmer.union_name,
-                    farmer.union_code,
-                )
-                for tag in tags
+        for tag, animal, banas_visits, cvcc_health in farmer_animals[index - 1]:
+            kept = next(kept_visits)
+            shown_visits += len(kept)
+            _append_animal_markdown(
+                lines,
+                tag,
+                animal,
+                kept,
+                cvcc_health,
+                omitted_visits=len(banas_visits or []) - len(kept),
             )
+
+    if shown_visits < total_visits:
+        lines.insert(
+            header_end,
+            f"- **Operated visits:** only the {shown_visits} most recent of {total_visits} are listed "
+            f"(at most {MAX_VISITS_PER_ANIMAL} per animal). An animal with an \"Older operated visits "
+            "not shown\" line has more visits than listed: never say that animal has no other visits.",
         )
-        for tag, animal, banas_visits, cvcc_health in animal_contexts:
-            _append_animal_markdown(lines, tag, animal, banas_visits, cvcc_health)
 
     return FarmerContextBundle(
         markdown="\n".join(lines),
@@ -600,15 +647,76 @@ def _format_cvcc_deworming(
     return " || ".join(parts) if parts else None
 
 
+# Visit dates seen from Banas: note/schedule/entry "DD.MM.YYYY HH:MM", report
+# "M/D/YYYY h:mm:ss AM". ISO forms are accepted too.
+_VISIT_TIME_FORMATS = (
+    "%d.%m.%Y %H:%M",
+    "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y",
+    "%m/%d/%Y %I:%M:%S %p",
+)
+
+
+def _parse_visit_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    value = value.strip()
+    for fmt in _VISIT_TIME_FORMATS:
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _visit_sort_key(visit: BanasOperatedVisitModel) -> tuple[bool, datetime]:
+    """Newest first under reverse=True; undated visits sort last, in source order."""
+    for value in (
+        visit.visit_note_date,
+        visit.visit_schedule_date,
+        visit.entry_time,
+        visit.visit_allocation_date,
+        visit.report_date,
+    ):
+        parsed = _parse_visit_time(value)
+        if parsed is not None:
+            return True, parsed
+    return False, datetime.min
+
+
+def _recent_visits(
+    visit_lists: list[list[BanasOperatedVisitModel] | None],
+) -> list[list[BanasOperatedVisitModel]]:
+    """The visits to render for each animal, newest first: at most
+    MAX_VISITS_PER_ANIMAL per animal and MAX_VISITS_TOTAL over all of them."""
+    per_animal = [
+        sorted(visits or [], key=_visit_sort_key, reverse=True)[:MAX_VISITS_PER_ANIMAL]
+        for visits in visit_lists
+    ]
+    candidates = [
+        (animal, visit) for animal, visits in enumerate(per_animal) for visit in visits
+    ]
+    candidates.sort(key=lambda c: _visit_sort_key(c[1]), reverse=True)
+    keep = {id(visit) for _, visit in candidates[:MAX_VISITS_TOTAL]}
+    return [[visit for visit in visits if id(visit) in keep] for visits in per_animal]
+
+
 def _append_banas_visit_markdown(
-    lines: list[str], visits: list[BanasOperatedVisitModel] | None
+    lines: list[str],
+    visits: list[BanasOperatedVisitModel] | None,
+    omitted: int = 0,
 ) -> None:
-    if not visits:
+    if not visits and not omitted:
         return
 
     lines.append("")
-    lines.append("#### Operated visits")
-    for index, visit in enumerate(visits, start=1):
+    lines.append("#### Operated visits (most recent first)")
+    if omitted:
+        lines.append(f"- **Older operated visits not shown:** {omitted}")
+    for index, visit in enumerate(visits or [], start=1):
         lines.append("")
         lines.append(f"##### Visit {index}")
         visit_fields = [
@@ -674,6 +782,7 @@ def _append_animal_markdown(
     animal: AnimalModel | None,
     banas_visits: list[BanasOperatedVisitModel] | None = None,
     cvcc_health: CvccHealthResponseModel | None = None,
+    omitted_visits: int = 0,
 ) -> None:
     lines.append("")
     lines.append(f"### Animal {tag}")
@@ -704,7 +813,7 @@ def _append_animal_markdown(
         ]
         for label, value in animal_fields:
             _add_field(lines, label, value)
-    _append_banas_visit_markdown(lines, banas_visits)
+    _append_banas_visit_markdown(lines, banas_visits, omitted_visits)
     _append_cvcc_health_markdown(lines, cvcc_health)
 
 
@@ -726,6 +835,21 @@ async def _fetch_or_none(
         return None
     _record_lookup(_PROVIDER_OF_LABEL.get(label, label))
     return result
+
+
+def _animal_cache_entries(farmers: list[FarmerModel]) -> list:
+    """The response-cache entries the animal gather below reads, in one list."""
+    entries = []
+    for farmer in farmers:
+        union = canonical_union_name(farmer.union_name)
+        for tag in farmer.animal_tags or []:
+            entries += animal_cache_entries(
+                tag,
+                farmer.union_code,
+                banas=union == UnionName.BANAS.value and bool(farmer.union_code),
+                cvcc=union == UnionName.KAIRA.value and bool(farmer.union_code),
+            )
+    return entries
 
 
 async def _no_extra_animal_record() -> None:

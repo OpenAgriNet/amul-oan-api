@@ -12,6 +12,7 @@ import marqo
 from pydantic import BaseModel, Field
 from pydantic_ai import ModelRetry, RunContext
 
+from agents.crop_protection import mentions_banned_pesticide
 from agents.deps import FarmerContext
 from agents.tools.telemetry import reason, report_tool
 from agents.voice.tools.terms import normalize_text_with_glossary
@@ -63,14 +64,14 @@ def _validate_search_query(query: str) -> str:
 
     lowered = normalized.lower()
     if any(p in lowered for p in _REFUSAL_OR_META_PATTERNS):
-        logger.warning("Search query validation failed: refusal/meta leakage query=%s", normalized)
+        logger.warning("Search query validation failed: refusal/meta leakage query_chars=%s", len(normalized or ""))
         raise ModelRetry(
             "INVALID_QUERY: REFUSAL_TEXT_LEAK. "
             "Provide only concise domain keywords, never policy/refusal/meta text."
         )
 
     if any(p in lowered for p in _WRONG_INTENT_HINTS):
-        logger.warning("Search query validation failed: known wrong-intent leakage query=%s", normalized)
+        logger.warning("Search query validation failed: known wrong-intent leakage query_chars=%s", len(normalized or ""))
         raise ModelRetry(
             "INVALID_QUERY: OFF_TOPIC_QUERY. "
             "Regenerate query aligned to user intent and agricultural topic."
@@ -78,7 +79,7 @@ def _validate_search_query(query: str) -> str:
 
     token_count = len(_TOKEN_RE.findall(lowered))
     if token_count > 20:
-        logger.warning("Search query validation failed: too long token_count=%s query=%s", token_count, normalized)
+        logger.warning("Search query validation failed: too long token_count=%s", token_count)
         raise ModelRetry(
             "INVALID_QUERY: QUERY_TOO_LONG. "
             "Use 2-12 concise keywords capturing entity/problem/task."
@@ -86,13 +87,13 @@ def _validate_search_query(query: str) -> str:
 
     sentence_markers = ("?", ".", "!", " because ", " please ", " should ", " would ")
     if token_count >= 12 and any(marker in lowered for marker in sentence_markers):
-        logger.warning("Search query validation failed: narrative query=%s", normalized)
+        logger.warning("Search query validation failed: narrative query_chars=%s", len(normalized or ""))
         raise ModelRetry(
             "INVALID_QUERY: NARRATIVE_QUERY. "
             "Use compact keyword query, not a sentence or explanation."
         )
 
-    logger.info("Search query validation passed: query=%s", normalized)
+    logger.info("Search query validation passed: query_chars=%s", len(normalized or ""))
     return normalized
 
 
@@ -474,6 +475,16 @@ async def search_documents(
                     },
                 )
 
+        # Drop the whole passage, including any accompanying dose, before
+        # selecting the final hits so safe lower-ranked results can fill the slot.
+        results = [
+            hit
+            for hit in results
+            if not any(
+                mentions_banned_pesticide(str(hit.get(key) or ""))
+                for key in ("text", "name", "name_en", "name_gu", "filename")
+            )
+        ]
         rerank_mode = (os.getenv("MARQO_RERANK_MODE", "bm25lite") or "bm25lite").strip().lower()
         if rerank_mode not in {"off", "none", "disabled"}:
             results = _rerank_hits(query, results)

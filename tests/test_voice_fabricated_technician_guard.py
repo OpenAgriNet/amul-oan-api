@@ -24,8 +24,6 @@ from app.voice.farmer import _build_ai_technician_summary
 PROMPTS = Path(__file__).resolve().parents[1] / "assets" / "prompts"
 PROMPT_FILES = [
     "voice_system_translation_pipeline_en.md",
-    "voice_system_translation_pipeline_gpt5_1_en.md",
-    "voice_system_translation_pipeline_gemma4_en.md",
 ]
 LEAKED_NAMES = ["Ramesh Patel", "Suresh Patel", "Mahesh Parmar", "રાકેશ પટેલ", "સુરેશ પટેલ"]
 VALID_TECH_ID = "YWl0LXRlY2gtMDAwMDAwMQ=="  # 24 base64 chars — the real prod shape
@@ -59,7 +57,7 @@ def test_populated_technician_context_is_unchanged():
         "technicians": [{"userId": VALID_TECH_ID, "fullName": "Real Name",
                          "mobileNumber": "9876543210"}],
     }]))
-    assert f"id={VALID_TECH_ID} full_name=Real Name" in summary
+    assert f"id={VALID_TECH_ID} name=Real" in summary
     assert "Do NOT name any technician" not in summary
 
 
@@ -96,7 +94,7 @@ def test_invented_booking_never_reaches_the_partner_api(monkeypatch):
     async def in_scope():
         return True
 
-    ctx = SimpleNamespace(deps=SimpleNamespace(session_id="s1", ensure_in_scope=in_scope,
+    ctx = SimpleNamespace(deps=SimpleNamespace(session_id="s1", ensure_in_scope=in_scope, record_voice_booking_attempt=lambda: None,
                                                farmer_unions=[]))
     out = asyncio.run(ai_mod.create_ai_call(ctx, "U11223", "S67890", "F12345", "T55667",
                                             next(iter(AISpecies))))

@@ -17,13 +17,9 @@ from helpers.utils import get_prompt  # noqa: E402
 
 VARIANTS = [
     "voice_system_translation_pipeline_en",
-    "voice_system_translation_pipeline_gpt5_1_en",
-    "voice_system_translation_pipeline_gemma4_en",
 ]
-# gpt-5.1 sits at its 4500-word cap, so it carries only the routing line.
 FULL_RULE_VARIANTS = {
     "voice_system_translation_pipeline_en": "## Mandi Price Rules",
-    "voice_system_translation_pipeline_gemma4_en": "## get_vistaar_mandi_prices",
 }
 CONTEXT = {
     "creation_date_words": "eleventh February two thousand twenty six",

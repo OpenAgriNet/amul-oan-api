@@ -26,6 +26,7 @@ from typing import Any, AsyncIterator, Optional
 import regex
 
 from agents.tools.models.union import UNION_BANNED_MESSAGE, union_banned_message
+from app import log_context
 from app.llm_core import Step
 from app.services.translation import translate_text, translate_text_stream_fast, translation_channel
 from app.turn.types import StalenessCheck, Turn
@@ -257,6 +258,11 @@ def _trouble_message(target_lang: str) -> str:
     return TRANSLATION_TROUBLE_MESSAGE.get(target_lang, TRANSLATION_TROUBLE_MESSAGE["en"])
 
 
+def failure_reply(turn: Turn) -> str:
+    """Voice's failure reply: the trouble line in the caller's language."""
+    return _trouble_message((turn.target_lang or "gu").strip().lower())
+
+
 async def render_for_caller(text_en: str, target_lang: str, *, execution) -> str:
     """Render English loop text for the caller's language outside the agent loop,
     on the turn's ExecutionContext, so a fixed reply uses the turn's models."""
@@ -279,9 +285,9 @@ async def render_for_caller(text_en: str, target_lang: str, *, execution) -> str
         return _prepare_voice_output(translated, normalized_target)
     except Exception as e:
         logger.error(
-            "Caller render translation failed; target_lang=%s text=%r error=%s",
+            "Caller render translation failed; target_lang=%s text_chars=%s error=%s",
             normalized_target,
-            text_en[:120],
+            len(text_en or ""),
             e,
         )
         return _trouble_message(normalized_target)
@@ -414,6 +420,9 @@ class VoiceSink:
                     yield text
         except Exception as error:
             self._failed = True
+            if not self._spoken:
+                # The agent's tiers all failed before the caller heard anything.
+                log_context.set_turn_reason("all_tiers_failed")
             current_trace().record_failure(error)
             logger.error(
                 "Voice agent stream failed %s first token; session_id=%s process_id=%s error=%s",

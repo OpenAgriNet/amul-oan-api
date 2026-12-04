@@ -1,6 +1,10 @@
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
+# JSON lines on stdout for every logger, before anything else logs (LOG_LEVEL, LOG_FORMAT).
+from app import logging_setup
+
+logging_setup.configure(settings.log_level, settings.log_format, settings.environment)
 from contextlib import asynccontextmanager
 from app.tasks.scheme_scheduler import start_scheme_scheduler, stop_scheme_scheduler
 from app.tasks.telemetry_queue import start_telemetry_worker, stop_telemetry_worker
@@ -24,36 +28,25 @@ from app.services import heat_alert_call, outbound_call
 # Configure observability (Langfuse + pydantic-ai instrumentation) before router
 # imports that pull in agents, tools, and voice/chat pipelines.
 import app.observability  # noqa: F401, E402
+from app import debug_view  # noqa: E402
+
+# The dev UI's Debug panel: on dev and previews that ask for it, chat turns' spans are
+# kept too (app/debug_view.py). A no-op anywhere else.
+debug_view.install()
 
 # Import all routers
-from app.routers import chat, transcribe, suggestions, tts, health, auth, user, telemetry, beckn, webhooks, ui_flags
+from app.routers import chat, transcribe, suggestions, tts, health, auth, user, telemetry, beckn, webhooks, ui_flags, agui
 import logging
-import re
 
-
-class _RedactQueryParam(logging.Filter):
-    """uvicorn's access line carries the GET query string, i.e. the farmer's raw message."""
-
-    _QUERY = re.compile(r"([?&])query=[^&]*")
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple) and len(record.args) >= 3:
-            args = list(record.args)
-            args[2] = self._QUERY.sub(r"\1query=<redacted>", str(args[2]))
-            record.args = tuple(args)
-        return True
-
-
-logging.getLogger("uvicorn.access").addFilter(_RedactQueryParam())
+logger = logging.getLogger("main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan events for startup and shutdown"""
     # Startup
-    print(f"🚀 {settings.app_name} starting up...")
-    print(f"📍 Environment: {settings.environment}")
-    print(f"🔧 Debug mode: {settings.debug}")
-    print(f"🌐 CORS origins: {settings.allowed_origins}")
+    logger.info("startup", extra={"event": "app_startup", "debug": settings.debug})
+    from app import asyncgen_watch
+    asyncgen_watch.install()
     # Every supported private-data and booking tool now requires the callback
     # bridge. Refuse a superficially healthy deployment that cannot complete a
     # tool transaction.
@@ -71,7 +64,7 @@ async def lifespan(app: FastAPI):
     except _llm_runtime.BootRefused:  # intentional hard-gate — must NOT be swallowed
         raise
     except Exception as _llm_exc:  # pragma: no cover - defensive
-        print(f"⚠️  llm_core configure skipped: {_llm_exc}")
+        logger.error("llm_core configure skipped", exc_info=True, extra={"event": "llm_core_configure_failed"})
     await start_telemetry_worker()
     await start_scheme_scheduler()
     await start_farmer_refresh_worker()
@@ -79,16 +72,21 @@ async def lifespan(app: FastAPI):
     await start_health_poller()
     await start_webhook_cleanup_worker()
     await heat_alert_call.recover()
+    from app import metrics as _metrics
+    await _metrics.start_pool_sampler()
     yield
     # Shutdown
+    await _metrics.stop_pool_sampler()
     await outbound_call.cancel_scheduled()
     await stop_webhook_cleanup_worker()
     await stop_health_poller()
     await stop_cattle_listings_refresher()
     await stop_farmer_refresh_worker()
     await stop_scheme_scheduler()
+    from app.core.cache import close_redis
+    await close_redis()  # after every Redis user above; the telemetry worker doesn't use it
     await stop_telemetry_worker()
-    print(f"🛑 {settings.app_name} shutting down...")
+    logger.info("shutdown", extra={"event": "app_shutdown"})
 
 # Disable API docs in production to avoid exposing full API surface
 _docs_enabled = settings.environment != "production"
@@ -112,8 +110,16 @@ app.add_middleware(
     allow_methods=settings.allowed_methods,
     allow_headers=settings.allowed_headers,
     # The chat response's trace id, which a browser client may read only when exposed.
-    expose_headers=["X-Trace-Id"],
+    expose_headers=["X-Trace-Id", "X-Chat-Format"],
 )
+
+# Request latency and status per route, outermost so it sees every response.
+from app.metrics import RequestMetricsMiddleware  # noqa: E402
+
+app.add_middleware(RequestMetricsMiddleware)
+# Request id + one access line per request; added last so it is the outermost
+# user middleware and sees every response and exception.
+app.add_middleware(logging_setup.RequestLogMiddleware)
 
 
 @app.get("/")
@@ -127,10 +133,16 @@ async def root():
     }
 
 @app.get("/metrics")
-async def metrics():
+def metrics(request: Request):
     """Prometheus exposition for the unified LLM pipeline (plain text, no auth,
     scraped internally). render() is a no-op safe stub when prometheus_client is
-    absent, so this route works whether or not the dependency is installed."""
+    absent, so this route works whether or not the dependency is installed.
+
+    Prometheus scrapes the pod directly; a request that came through the ingress
+    carries X-Forwarded-For / X-Real-IP and gets a 404, so internal endpoint names
+    stay inside the cluster. Sync, so render()'s file reads run off the event loop."""
+    if "x-forwarded-for" in request.headers or "x-real-ip" in request.headers:
+        return Response(status_code=404)
     from app import metrics as _metrics
     body, content_type = _metrics.render()
     return Response(content=body, media_type=content_type)
@@ -138,6 +150,7 @@ async def metrics():
 # Include all routers with API prefix from settings
 app.include_router(auth.router, prefix=settings.api_prefix)  # Auth router (no auth required)
 app.include_router(chat.router, prefix=settings.api_prefix)
+app.include_router(agui.router, prefix=settings.api_prefix)
 app.include_router(transcribe.router, prefix=settings.api_prefix)
 app.include_router(suggestions.router, prefix=settings.api_prefix)
 app.include_router(tts.router, prefix=settings.api_prefix)
@@ -159,6 +172,14 @@ if settings.voice_route_enabled:
     app.include_router(voice.router, prefix=settings.api_prefix)
 
 if settings.test_cases_route_enabled:
-    from app.routers import test_cases
+    from app.routers import evals, test_cases
 
     app.include_router(test_cases.router, prefix=settings.api_prefix)
+    # Run results for the same screen, read-only.
+    app.include_router(evals.router, prefix=settings.api_prefix)
+
+if debug_view.active():
+    # Dev and previews only (DEBUG_VIEW_ENABLED with ENVIRONMENT=development).
+    from app.routers import debug
+
+    app.include_router(debug.router, prefix=settings.api_prefix)
