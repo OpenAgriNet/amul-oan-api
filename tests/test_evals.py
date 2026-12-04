@@ -64,6 +64,7 @@ class FakeLangfuse:
             "g1": trace("g1", "Q", "A", 4, session="s2", scores=[score("golden_brevity", 4, 10)]),
         }
         self.edited = {}
+        self.versions_unreadable = False
         self.run_items = [NS(dataset_item_id=CASE_ID, trace_id="t2", created_at=at(30)),
                           NS(dataset_item_id=GONE_ID, trace_id="g1", created_at=at(31))]
         self.async_api = NS(
@@ -92,6 +93,8 @@ class FakeLangfuse:
         return self.edited[item_id][1] if item_id in self.edited else self.items[item_id]
 
     async def list_items(self, *, dataset_name, version, page, limit):
+        if self.versions_unreadable:
+            raise RuntimeError("Langfuse could not read the dataset at that version")
         # An item edited later (self.edited: id -> (when, item)) shows its edit from then on.
         return paged([self.edited[i][1] if i in self.edited and version >= self.edited[i][0] else item
                       for i, item in self.items.items()])
@@ -170,6 +173,10 @@ def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client, edited_at):
     got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
     shown = [(t["question"], t["reference"], t["trace_id"]) for t in got["turns"]]
     assert shown == [("Q1", "R1", "t1"), ("Q2", "R2", "t2")]
+    # When Langfuse can't give the copies from then, the run is not shown with today's.
+    langfuse.versions_unreadable = True
+    assert client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").status_code == 503
+    assert client.get(f"/api/evals/runs/{RUN}/").status_code == 503
 
 
 def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(client, monkeypatch):
@@ -195,6 +202,9 @@ def test_a_judge_test_run_scores_the_case_as_the_run_had_it_and_saves_nothing(cl
     cases.get_langfuse_client().traces["t1"] = trace("t1", "Q1, never asked", "x", 1)
     got = client.post(url, json={"judge": "brevity"}).json()
     assert got["score"] is None and "no reply" in got["reason"] and len(sent) == 1
+    for empty in (None, "", "  "):  # a turn the run answered with nothing is no reply either
+        cases.get_langfuse_client().traces["t1"] = trace("t1", "Q1", empty, 1)
+        assert client.post(url, json={"judge": "brevity"}).json()["score"] is None and len(sent) == 1
     # A judge scoped to Gujarati cases never sends this English case to the model.
     monkeypatch.setattr(evals_service, "_SCOPE", {"brevity": {"language": "gu"}})
     assert client.post(url, json={"judge": "brevity"}).json()["score"] == "not_applicable" and len(sent) == 1
