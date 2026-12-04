@@ -53,7 +53,7 @@ class NotFound(Exception):
 
 
 class NoCopyFromRun(Exception):
-    """Langfuse has no copy of a case from its run, and today's was edited since (503)."""
+    """Langfuse has no copy of a case from its run, and today's was edited since (409)."""
 
 
 async def _pages(fetch, **kwargs) -> list:
@@ -179,7 +179,11 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
     async def row(run_item: Any) -> dict:
         async with gate:
             # As it was at its own turn, as its detail shows it, even if edited while the run went on.
-            item = await _case_at(client, name, run_item, then)
+            # A case with no copy from then shows as such, with no text of today's; the rest still read.
+            try:
+                case = _case(await _case_at(client, name, run_item, then), run_item.dataset_item_id)
+            except NoCopyFromRun:
+                case = {**_case(None, run_item.dataset_item_id), "status": "NO_RUN_COPY"}
             try:
                 trace = await client.async_api.trace.get(run_item.trace_id, fields="core,scores")
             except Exception as exc:  # one unreadable trace leaves the rest of the run readable
@@ -187,7 +191,7 @@ async def run_detail(client: Any, name: str, run_name: str) -> dict:
                                run_name, run_item.dataset_item_id, run_item.trace_id, type(exc).__name__)
                 trace = None
         return {
-            **_case(item, run_item.dataset_item_id),
+            **case,
             "trace_id": run_item.trace_id,
             "judges": _judges(trace) if trace else {},
         }

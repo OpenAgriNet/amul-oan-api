@@ -178,11 +178,15 @@ def test_a_case_edited_after_the_run_shows_as_the_run_had_it(client, edited_at):
     langfuse.versions_unreadable = True
     assert client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").status_code == 503
     assert client.get(f"/api/evals/runs/{RUN}/").status_code == 503
-    # Nor when its copy from then lacks the case: today's, edited since, doesn't stand in.
+    # Nor when its copy from then lacks the case: today's, edited since, doesn't stand in. The case
+    # says why, and the run's list shows it with no text of today's, next to the other cases.
     langfuse.versions_unreadable = False
     langfuse.left_out.add(CASE_ID)
-    assert client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").status_code == 503
-    assert client.get(f"/api/evals/runs/{RUN}/").status_code == 503
+    refused = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/")
+    assert refused.status_code == 409 and "no copy of it from then" in refused.json()["detail"]
+    rows = {r["id"]: r for r in client.get(f"/api/evals/runs/{RUN}/").json()["cases"]}
+    assert rows[CASE_ID]["status"] == "NO_RUN_COPY" and "description" not in rows[CASE_ID]
+    assert rows[CASE_ID]["judges"]["brevity"]["score"] == 5 and rows[GONE_ID]["status"] == "MISSING"
     # Today's copy stands in when it hasn't changed since the run.
     langfuse.edited.clear()
     got = client.get(f"/api/evals/runs/{RUN}/cases/{CASE_ID}/").json()
