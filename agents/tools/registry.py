@@ -22,6 +22,7 @@ from agents.tools.cattle_trade import (
     get_cattle_trade_prices,
     get_verified_cattle_listings,
 )
+from agents.tools.farmer_profile import refresh_farmer_profile, prepare_refresh_farmer_profile
 from agents.tools.herd import find_animals, prepare_find_animals
 from agents.tools.search import search_documents
 from agents.tools.vet_offices import find_nearby_vet_offices
@@ -155,6 +156,16 @@ TOOLS = [
         docstring_format='auto',
         require_parameter_descriptions=True,
         prepare=prepare_find_animals,  # hidden unless a farmer record was resolved
+    ),
+
+    # The farmer record and AI technician list with their ages and a bounded
+    # refresh (agents/tools/farmer_profile.py). Shared with voice.
+    Tool(
+        reporting(refresh_farmer_profile),
+        takes_ctx=True,  # keyed by the signed-in mobile only
+        docstring_format='auto',
+        require_parameter_descriptions=True,
+        prepare=prepare_refresh_farmer_profile,  # hidden unless a farmer record was resolved
     ),
 
     Tool(

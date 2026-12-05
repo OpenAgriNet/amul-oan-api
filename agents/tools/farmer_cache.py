@@ -1027,6 +1027,39 @@ async def read_animal_refresh(phone: str) -> Optional[AnimalRefresh]:
 
 
 # Refreshes a tool started, held until they finish so the event loop does not drop them.
+_farmer_refreshes: set[asyncio.Task] = set()
+
+
+async def start_farmer_refresh(phone: str) -> bool:
+    """Refresh this farmer's record and technician list now, in this process,
+    for a tool that is waiting on them (the profile tool, issue 598): the
+    animal form of start_animal_refresh below. refresh_farmer_data takes the
+    farmer lock itself, so this only starts the task when no refresh holds
+    it; a caller that finds the lock taken joins that refresh by reading
+    read_animal_refresh instead.
+
+    Returns False when another refresh holds the lock.
+    """
+    phone = _normalize_cache_phone(phone)
+    try:
+        if await redis_client.exists(_refresh_lock_key(phone)):
+            return False
+    except Exception as e:
+        logger.warning("Failed to check the farmer refresh lock for phone hash %s...: %s", _phone_log_hash(phone), e)
+        return False
+    # Its own trace, as the worker's refresh has: it outlives the tool call and
+    # the turn. An empty context, so its root is not opened under the turn's span
+    # (asyncio.create_task(context=...) needs Python 3.11), as in
+    # start_animal_refresh.
+    task = contextvars.Context().run(
+        asyncio.get_running_loop().create_task, refresh_farmer_data(phone)
+    )
+    _farmer_refreshes.add(task)
+    task.add_done_callback(_farmer_refreshes.discard)
+    return True
+
+
+# Refreshes a tool started, held until they finish so the event loop does not drop them.
 _animal_refreshes: set[asyncio.Task] = set()
 
 

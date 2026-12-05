@@ -119,7 +119,7 @@ def test_signed_in_farmer_tools_drops_brittle_three():
 
     names = {t.name for t in SIGNED_IN_FARMER_TOOLS}
     assert names == {"search_memories", "list_memories", "read_memory", "find_animals",
-                     "get_union_scheme_data", "get_farmer_bonus_amount"}
+                     "refresh_farmer_profile", "get_union_scheme_data", "get_farmer_bonus_amount"}
     bonus_tool = next(
         t
         for t in SIGNED_IN_FARMER_TOOLS
