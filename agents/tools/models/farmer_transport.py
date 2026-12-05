@@ -110,6 +110,12 @@ class FarmerDataEnvelope(BaseModel):
     farmers: List[FarmerRecord] = []
     aiTechnicians: List[dict] = []
     fetchedAt: Optional[str] = None
+    # When the AI technician list was last fetched (or last tried, when the
+    # lookup failed), so the agent can say how old the list is and when a
+    # failed lookup last ran. Records cached before this field existed have
+    # no value; readers fall back to fetchedAt, stamped just before the
+    # technician fetch in the same refresh.
+    aiTechniciansFetchedAt: Optional[str] = None
     source: Optional[str] = None
     stale: bool = False
     staleReason: Optional[str] = None

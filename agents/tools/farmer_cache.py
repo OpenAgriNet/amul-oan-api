@@ -175,15 +175,48 @@ def _carry_over_animals(envelope: FarmerDataEnvelope, previous: Optional[FarmerD
     return new_tags
 
 
-def animals_age_seconds(envelope: Optional[FarmerDataEnvelope]) -> Optional[float]:
-    """Seconds since every animal was last fetched; None when never (or unreadable)."""
-    if envelope is None or not envelope.animalsFetchedAt:
+def _seconds_since_iso(value: Optional[str]) -> Optional[float]:
+    """Seconds since an ISO timestamp; None when missing or unreadable."""
+    if not value:
         return None
     try:
-        fetched_at = datetime.fromisoformat(envelope.animalsFetchedAt.replace("Z", "+00:00"))
+        fetched_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
     return (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds()
+
+
+def animals_age_seconds(envelope: Optional[FarmerDataEnvelope]) -> Optional[float]:
+    """Seconds since every animal was last fetched; None when never (or unreadable)."""
+    if envelope is None:
+        return None
+    return _seconds_since_iso(envelope.animalsFetchedAt)
+
+
+def profile_age_seconds(envelope: Optional[FarmerDataEnvelope]) -> Optional[float]:
+    """Seconds since the farmer record was last fetched; None when never (or unreadable).
+
+    The profile form of animals_age_seconds, for tools and context lines that
+    say how old the farmer record itself is.
+    """
+    return _envelope_age_seconds(envelope)
+
+
+def technicians_age_seconds(envelope: Optional[FarmerDataEnvelope]) -> Optional[float]:
+    """Seconds since the AI technician list was last fetched or tried; None when
+    never (or unreadable, or cached before the stamp existed)."""
+    if envelope is None:
+        return None
+    return _seconds_since_iso(envelope.aiTechniciansFetchedAt)
+
+
+def profile_expired(envelope: Optional[FarmerDataEnvelope]) -> bool:
+    """True when the farmer record was never fetched, is unreadable, or is past
+    its refresh interval: the profile form of animals_expired, on the same
+    freshness computation a cache read applies."""
+    if envelope is None:
+        return True
+    return _compute_freshness(envelope)[0]
 
 
 def _animals_expired(envelope: FarmerDataEnvelope) -> bool:
@@ -250,6 +283,23 @@ async def _clear_refresh_attempt_state(phone: str) -> None:
         await redis_client.delete(_refresh_attempt_key(phone))
     except Exception:
         pass
+
+
+async def farmer_refresh_retry_at(phone: str) -> Optional[str]:
+    """When the cache's retry wait for this phone lifts, or None when no wait is
+    active. Reads the same attempt state enqueue_farmer_refresh waits on, so a
+    tool that wants a refresh now can say when a retry is actually due."""
+    phone = _normalize_cache_phone(phone)
+    next_retry_at = (await _get_refresh_attempt_state(phone)).get("next_retry_at")
+    if not next_retry_at:
+        return None
+    try:
+        retry_after = datetime.fromisoformat(str(next_retry_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if datetime.now(timezone.utc) < retry_after.astimezone(timezone.utc):
+        return str(next_retry_at)
+    return None
 
 
 async def _enqueue_backoff_active(phone: str) -> bool:
@@ -338,13 +388,9 @@ def _compute_freshness(envelope: FarmerDataEnvelope) -> tuple[bool, Optional[str
 
 
 def _envelope_age_seconds(envelope: Optional[FarmerDataEnvelope]) -> Optional[float]:
-    if envelope is None or not envelope.fetchedAt:
+    if envelope is None:
         return None
-    try:
-        fetched_at = datetime.fromisoformat(envelope.fetchedAt.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds()
+    return _seconds_since_iso(envelope.fetchedAt)
 
 
 def exceeds_max_serve_stale(envelope: Optional[FarmerDataEnvelope]) -> bool:
@@ -485,6 +531,9 @@ async def refresh_farmer_data(phone: str, *, background: bool = False) -> Option
         if outcome == FarmerFetchOutcome.FOUND and records:
             envelope = FarmerDataEnvelope.from_records(records, source="api", lookup_status="found")
             envelope.aiTechnicians = await _fetch_ai_technicians(records)
+            # Stamped whether the lookup answered or failed: a failed group
+            # reads back as "last tried at", not as a list of unknown age.
+            envelope.aiTechniciansFetchedAt = datetime.now(timezone.utc).isoformat()
             new_tags = _carry_over_animals(envelope, await get_cached_farmer_data(phone))
             if background and settings.voice_route_enabled:
                 if _animals_expired(envelope):
