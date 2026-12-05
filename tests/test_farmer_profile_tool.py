@@ -269,6 +269,34 @@ def test_voice_reads_the_cache_only(profile_env, monkeypatch):
     assert out["technicians"]["age_hours"] == 0.5
 
 
+def test_a_failed_forced_refresh_on_a_current_record_reports_not_updated(profile_env, monkeypatch):
+    """Strict review B1: forcing a refresh on a one-hour-old record whose
+    upstream fetch errors fast must not read as "finished just now" with
+    current true. The cache keeps the old envelope and stamps the failure
+    only in its attempt state, so unchanged fetchedAt is the signal."""
+    redis, _, beckn = profile_env
+    stored_at = _store(redis, fetched_hours=1, technicians=[TECHNICIAN], tech_stamp=TECH_STAMP)
+
+    async def farmer_error(phone):
+        beckn.farmer_calls += 1
+        return None, FarmerFetchOutcome.ERROR
+
+    monkeypatch.setattr(fc, "fetch_farmer_info_with_outcome", farmer_error)
+
+    async def run():
+        out = json.loads(await profile.refresh_farmer_profile(_ctx(), refresh=True))
+        await asyncio.gather(*fc._farmer_refreshes)
+        return out
+
+    out = asyncio.run(run())
+
+    assert beckn.farmer_calls == 1
+    assert out["farmer"]["fetched_at"] == stored_at
+    assert out["farmer"]["refresh"] == "finished, but the farmer record was not updated"
+    assert out["farmer"]["current"] is False
+    assert out["technicians"]["next_retry_at"] is not None
+
+
 def test_prepare_hides_the_tool_without_a_resolved_farmer():
     tool_def = SimpleNamespace(name="refresh_farmer_profile")
 

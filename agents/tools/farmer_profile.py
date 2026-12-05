@@ -197,7 +197,12 @@ async def _profile(
 
     groups = _technician_groups(envelope)
     tech_failed = any(group["lookup_failed"] for group in groups)
-    expired = progress is None and profile_expired(envelope)
+    # A refresh that ran but left fetchedAt unchanged did not update the
+    # record: on a provider error the cache keeps the old envelope and stamps
+    # the failure only in its attempt state, so expiry alone would call that
+    # "finished just now" on a young record.
+    not_updated = refreshed and progress is None and envelope.fetchedAt == before_fetched_at
+    expired = progress is None and (profile_expired(envelope) or not_updated)
     if (tech_failed or expired) and progress is None:
         retry_at = await farmer_refresh_retry_at(mobile) or retry_at
     # Records cached before the stamp existed were stamped at fetchedAt just
