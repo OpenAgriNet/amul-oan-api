@@ -12,6 +12,7 @@ from agents.tools.farmer_cache import (
     _record_tags,
     animals_age_seconds,
     animals_expired,
+    profile_age_seconds,
     technician_lookup_failed,
 )
 from agents.tools.models.farmer_transport import FarmerDataEnvelope, FarmerRecord
@@ -173,6 +174,14 @@ def _build_compact_farmer_summary(envelope: Optional[FarmerDataEnvelope]) -> str
     ]
     if envelope.refreshAfter:
         lines.append(f"- Farmer refresh after: {envelope.refreshAfter}")
+    if envelope.fetchedAt:
+        # When the record was fetched, in the animal records' own words above:
+        # fresh/stale alone cannot tell a two-hour-old record from a four-day-old one.
+        age = profile_age_seconds(envelope)
+        fetched = f"- Farmer fetched at: {envelope.fetchedAt}"
+        if age is not None:
+            fetched += f" ({round(age / 3600, 1)} hours ago)"
+        lines.append(fetched)
     if first.farmerName:
         lines.append(f"- Farmer name: {first.farmerName}")
     if societies:
@@ -627,6 +636,13 @@ def _build_ai_technician_summary(envelope: Optional[FarmerDataEnvelope]) -> str:
         lines.append("- When asking the farmer to choose a technician, say the name exactly as given here, nothing longer.")
         lines.append("- Do not ask by technician position, number, option index, or ordinal words such as first, second, or third.")
         lines.append("- Mention phone only if a disambiguating mobile number is needed.")
+        # When the list was last fetched (or tried, for a group below that
+        # failed), stamped by the refresh that wrote these groups; records
+        # cached before the stamp fall back to the record's own fetch time,
+        # written just before the technician fetch in the same refresh.
+        tech_fetched_at = envelope.aiTechniciansFetchedAt or envelope.fetchedAt
+        if tech_fetched_at:
+            lines.append(f"- AI technician list last fetched at: {tech_fetched_at}")
         # Every group and every technician is listed. A cap here is silent: the
         # model cannot offer a technician it never saw, nor match one the caller
         # names, and nothing marks the list as partial (AMUL-39).
@@ -644,10 +660,17 @@ def _build_ai_technician_summary(envelope: Optional[FarmerDataEnvelope]) -> str:
                 if technician_lookup_failed(group):
                     # Distinct from "none exist": the lookup errored, so the
                     # agent must not assert the society has no technicians.
+                    tried = f" Last tried at {tech_fetched_at}." if tech_fetched_at else ""
+                    # This stale reason is set on the read that queued the retry.
+                    retry = (
+                        " A background retry is queued; say it will be checked again shortly."
+                        if envelope.staleReason == "ai_technician_lookup_failed"
+                        else ""
+                    )
                     lines.append(
                         "- AI technician option: could not be retrieved for this farmer group "
                         "right now; say technician details are temporarily unavailable and ask "
-                        "the caller to try again later. Do not say the society has no technicians."
+                        f"the caller to try again later.{tried}{retry} Do not say the society has no technicians."
                     )
                 else:
                     lines.append("- AI technician option: none available for this farmer group.")

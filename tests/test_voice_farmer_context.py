@@ -20,6 +20,20 @@ def _envelope(record: dict) -> FarmerDataEnvelope:
     return FarmerDataEnvelope.from_records([record], source="api", lookup_status="found")
 
 
+def test_farmer_block_says_when_the_record_was_fetched():
+    """Issue 598: the block said fresh/stale and a refresh-after time, never when
+    the record was fetched, so a four-day-old record read like a new one."""
+    from datetime import datetime, timedelta, timezone
+
+    envelope = _envelope({"farmerName": "X"})
+    fetched_at = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    envelope.fetchedAt = fetched_at
+
+    summary = voice._build_compact_farmer_summary(envelope)
+
+    assert f"- Farmer fetched at: {fetched_at} (2.0 hours ago)" in summary
+
+
 def test_summary_falls_back_to_tag_count_when_totalanimals_null():
     """Turn-A fix: a record missing totalAnimals (the incident shape) still
     answers 'you have N animals' by deriving N from the tag list."""
