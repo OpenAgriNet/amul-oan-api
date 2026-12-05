@@ -70,7 +70,7 @@ class TestBonusTool:
         )
         assert "### Bonus Amount" in result
         assert (
-            "| 2026-04-01 - 2026-04-01 | DEMO_2004 | FARMER1 | 1273.10 |" in result
+            "| 01-Apr-2026 - 01-Apr-2026 | DEMO_2004 | FARMER1 | 1273.10 |" in result
         )
 
     def test_missing_authenticated_mobile_never_calls_backend(self, monkeypatch):
@@ -239,8 +239,8 @@ class TestBonusTool:
         result = asyncio.run(bonus_tool.get_farmer_bonus_amount(_ctx()))
 
         assert len(calls) == 2
-        assert "| 2026-04-01 - 2026-04-01 | SOC_0001 | F_0001 | 100.00 |" in result
-        assert "| 2026-04-01 - 2026-04-01 | SOC_0002 | F_0002 | 200.00 |" in result
+        assert "| 01-Apr-2026 - 01-Apr-2026 | SOC_0001 | F_0001 | 100.00 |" in result
+        assert "| 01-Apr-2026 - 01-Apr-2026 | SOC_0002 | F_0002 | 200.00 |" in result
 
     def test_optional_label_fields_fallback_to_dashes(self, monkeypatch):
         _patch_farmers(monkeypatch, [_farmer()])
@@ -263,4 +263,4 @@ class TestBonusTool:
         result = asyncio.run(bonus_tool.get_farmer_bonus_amount(_ctx()))
 
         assert "fetched successfully" in result
-        assert "| 2026-04-01 - 2026-04-01 | - | - | 0.00 |" in result
+        assert "| 01-Apr-2026 - 01-Apr-2026 | - | - | 0.00 |" in result
