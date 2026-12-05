@@ -211,6 +211,7 @@ async def test_ai_technician_catalog_mapper(monkeypatch):
     assert [record.model_dump() for record in technicians] == [{
         "userId": "TECH-1",
         "fullName": "Technician One",
+        "gujaratiFullName": None,
         "mobileNumber": "9000000000",
     }]
 
