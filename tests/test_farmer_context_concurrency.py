@@ -151,16 +151,16 @@ def _bundle(monkeypatch, accounts, technicians_by_society, delay_by_society):
     calls = []
 
     async def _farmers(_mobile, **_kw):
-        return accounts
+        return accounts, None
 
     async def _technicians(*, union_code, society_code, force_refresh=False):
         calls.append(society_code)
         await asyncio.sleep(delay_by_society[society_code])
         return [AITechnicianRecord(userId=f"u-{society_code}", fullName=technicians_by_society[society_code],
-                                   mobileNumber="9000000000")]
+                                   mobileNumber="9000000000")], None
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", _farmers)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", _technicians)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", _farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", _technicians)
 
     async def _go():
         started = time.monotonic()

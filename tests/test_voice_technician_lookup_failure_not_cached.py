@@ -102,6 +102,35 @@ class TestPromptWording:
         )
         assert "temporarily unavailable" in summary
 
+    def test_failed_lookup_says_when_it_was_last_tried_and_that_a_retry_is_queued(self):
+        from datetime import datetime, timedelta, timezone
+
+        stamped = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        envelope = _envelope([_group(technicians=None, failed=True)])
+        envelope.aiTechniciansFetchedAt = stamped
+        envelope.staleReason = "ai_technician_lookup_failed"
+
+        summary = _build_ai_technician_summary(envelope)
+
+        assert f"Last tried at {stamped}" in summary
+        assert "background retry is queued" in summary
+
+    def test_technician_summary_says_when_the_list_was_last_fetched(self):
+        from datetime import datetime, timedelta, timezone
+
+        stamped = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+        envelope = _envelope([
+            _group(
+                technicians=[{"userId": "AIT001", "fullName": "A", "mobileNumber": "9"}],
+                failed=False,
+            )
+        ])
+        envelope.aiTechniciansFetchedAt = stamped
+
+        summary = _build_ai_technician_summary(envelope)
+
+        assert f"AI technician list last fetched at: {stamped}" in summary
+
     def test_genuinely_empty_society_still_says_none_available(self):
         summary = _build_ai_technician_summary(
             _envelope([_group(technicians=[], failed=False)])

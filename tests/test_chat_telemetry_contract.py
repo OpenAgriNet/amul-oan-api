@@ -192,7 +192,7 @@ def _module_steps(monkeypatch):
     execution = SimpleNamespace(info=lambda _step: SimpleNamespace(model_name="gemma"), run=_suggest)
 
     async def _farmers(_mobile, **_kw):
-        return [FarmerModel.model_validate({"unionName": "Kaira", "unionCode": "2021", "societyCode": "S1", "tagNo": "T1"})]
+        return [FarmerModel.model_validate({"unionName": "Kaira", "unionCode": "2021", "societyCode": "S1", "tagNo": "T1"})], None
 
     async def _animal(tag, **_kw):
         return AnimalModel.model_validate({"tagNumber": tag})
@@ -201,13 +201,13 @@ def _module_steps(monkeypatch):
         raise RuntimeError("cvcc down")
 
     async def _technicians(**_kw):
-        return []
+        return [], None
 
     monkeypatch.setattr(farmer_context, "get_langfuse_client", lambda: client)
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", _farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", _farmers)
     monkeypatch.setattr(farmer_context, "fetch_animal_profile", _animal)
     monkeypatch.setattr(farmer_context, "fetch_cvcc_health", _cvcc)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", _technicians)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", _technicians)
 
     async def _go():
         args = ("Give the cow water.", "english", "gu", 0.0, 64)

@@ -66,6 +66,65 @@ async def test_successful_response_is_cached_with_hashed_identity(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_timed_load_reports_when_the_response_was_fetched(monkeypatch):
+    """Issue 598: chat's farmer context is built from these caches, so a timed
+    load must say when the cached response was fetched, on a miss and on a hit."""
+    from datetime import datetime, timezone
+
+    memory = MemoryCache()
+    monkeypatch.setattr(response_cache, "cache", memory)
+    loads = 0
+
+    async def loader():
+        nonlocal loads
+        loads += 1
+        return ["fresh"]
+
+    arguments = dict(
+        policy=_policy(),
+        identity={"mobile": "9000000000"},
+        loader=loader,
+        encode=lambda value: value,
+        decode=lambda value: value,
+        is_negative=lambda value: not value,
+    )
+    value, fetched_at = await response_cache.get_or_load_timed(**arguments)
+    again, cached_at = await response_cache.get_or_load_timed(**arguments)
+
+    assert (value, again) == (["fresh"], ["fresh"])
+    assert loads == 1
+    assert cached_at == fetched_at
+    stamped = datetime.fromisoformat(fetched_at)
+    assert abs((datetime.now(timezone.utc) - stamped).total_seconds()) < 60
+
+
+@pytest.mark.asyncio
+async def test_timed_load_of_a_legacy_entry_without_a_stamp_reports_none(monkeypatch):
+    memory = MemoryCache()
+    monkeypatch.setattr(response_cache, "cache", memory)
+    key = response_cache._cache_key(_policy(), {"id": "private"})
+    memory.values[(response_cache._CACHE_NAMESPACE, key)] = {
+        "version": response_cache._CACHE_VERSION,
+        "value": ["cached"],
+    }
+
+    async def loader():
+        raise AssertionError("cache hit expected")
+
+    value, fetched_at = await response_cache.get_or_load_timed(
+        policy=_policy(),
+        identity={"id": "private"},
+        loader=loader,
+        encode=lambda value: value,
+        decode=lambda value: value,
+        is_negative=lambda value: not value,
+    )
+
+    assert value == ["cached"]
+    assert fetched_at is None
+
+
+@pytest.mark.asyncio
 async def test_negative_response_uses_short_ttl_and_force_refresh_replaces_it(monkeypatch):
     memory = MemoryCache()
     monkeypatch.setattr(response_cache, "cache", memory)
@@ -235,16 +294,16 @@ async def test_farmer_context_reads_a_whole_herd_from_the_cache_in_one_round_tri
         return [FarmerModel.model_validate({
             "unionName": "Kaira", "unionCode": "U-KAIRA", "societyCode": "S1",
             "farmerCode": "F1", "farmerName": "Farmer One", "tagNo": ",".join(tags),
-        })]
+        })], None
 
     async def technicians(**kwargs):
-        return []
+        return [], None
 
     async def no_live_call(*args, **kwargs):
         raise AssertionError("cache hit expected")
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
     monkeypatch.setattr(amul, "_fetch_animal_profile_live", no_live_call)
     monkeypatch.setattr(amul, "_fetch_cvcc_health_live", no_live_call)
 
@@ -282,16 +341,16 @@ async def test_banas_herd_reads_once_and_still_caps_visits(monkeypatch):
     async def farmers(mobile, **kwargs):
         return [FarmerModel.model_validate({
             "unionName": "Banas", "unionCode": "U-BANAS", "societyCode": "S1", "farmerCode": "F1", "tagNo": tags,
-        })]
+        })], None
 
     async def technicians(**kwargs):
-        return []
+        return [], None
 
     async def no_live_call(*args, **kwargs):
         raise AssertionError("cache hit expected")
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
     monkeypatch.setattr(amul, "_fetch_animal_profile_live", no_live_call)
     monkeypatch.setattr(amul, "_fetch_banas_visits_live", no_live_call)
 

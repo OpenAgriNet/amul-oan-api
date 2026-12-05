@@ -125,6 +125,9 @@ async def test_agent_read_adapters_share_the_central_cache_interface(monkeypatch
         observed.append((kwargs["policy"], kwargs["force_refresh"]))
         return await kwargs["loader"]()
 
+    async def cached_timed(**kwargs):
+        return await cached(**kwargs), None
+
     async def no_farmers(*args, **kwargs):
         return []
 
@@ -138,6 +141,7 @@ async def test_agent_read_adapters_share_the_central_cache_interface(monkeypatch
         return []
 
     monkeypatch.setattr(adapter, "get_or_load", cached)
+    monkeypatch.setattr(adapter, "get_or_load_timed", cached_timed)
     monkeypatch.setattr(adapter, "_fetch_authenticated_farmers_live", no_farmers)
     monkeypatch.setattr(adapter, "_fetch_animal_profile_live", no_animal)
     monkeypatch.setattr(adapter, "_fetch_cvcc_health_live", no_cvcc)

@@ -31,6 +31,7 @@ from agents.tools.memory_tools import (
 from agents.tools.vistaar import get_vistaar_mandi_prices
 from agents.voice.tools.vistaar import get_vistaar_weather
 from agents.tools.telemetry import reporting
+from agents.tools.farmer_profile import refresh_farmer_profile_spoken, prepare_refresh_farmer_profile
 from agents.tools.herd import find_animals_spoken, prepare_find_animals
 
 
@@ -189,6 +190,15 @@ SIGNED_IN_FARMER_TOOLS = [
         docstring_format='auto',
         require_parameter_descriptions=True,
         prepare=prepare_find_animals,
+    ),
+    # The farmer record and AI technicians with their ages and a bounded
+    # refresh, shared with chat (agents/tools/farmer_profile.py).
+    Tool(
+        _with_nudge_signal(refresh_farmer_profile_spoken),  # named refresh_farmer_profile, like chat's
+        takes_ctx=True,
+        docstring_format='auto',
+        require_parameter_descriptions=True,
+        prepare=prepare_refresh_farmer_profile,
     ),
     Tool(
         _with_nudge_signal(get_union_scheme_data),

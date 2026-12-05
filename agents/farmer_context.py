@@ -2,17 +2,17 @@ import asyncio
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, TypeVar
 
 from agents.tools.farmer import normalize_phone_to_mobile
 from agents.tools.beckn.amul import (
     animal_cache_entries,
-    fetch_authenticated_farmers,
     fetch_animal_profile,
+    fetch_authenticated_farmers_timed,
     fetch_banas_visits,
     fetch_cvcc_health,
-    search_ai_technicians,
+    search_ai_technicians_timed,
 )
 from agents.tools.models.animal import AnimalModel
 from agents.tools.models.banas_visit import (
@@ -269,19 +269,37 @@ def _append_farmer_markdown(lines: list[str], farmer: FarmerModel, index: int) -
     _append_section(lines, "### Milk metrics", milk_fields)
 
 
+def _fetched_age_hours(value: str | None) -> float | None:
+    """Hours since an ISO fetch stamp, for the freshness lines below."""
+    if not value:
+        return None
+    try:
+        fetched_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds() / 3600
+
+
 async def _get_ai_technicians_for_farmer(
     farmer: FarmerModel,
     *,
     force_refresh: bool = False,
-) -> tuple[list[str] | None, str | None]:
+) -> tuple[list[str] | None, str | None, str | None]:
+    """Technician lines, an error, and when the list was fetched or last tried.
+
+    The stamp is the cached response's own fetch time on a hit (issue 598),
+    and the attempt time on a failure: failures are never cached, so a later
+    request retries the lookup.
+    """
     if not farmer.union_code or not farmer.society_code:
-        return None, "AI technician lookup skipped because union code or society code is missing."
+        return None, "AI technician lookup skipped because union code or society code is missing.", None
 
     # Directed search/on_search transaction to the single Amul BPP. The union
     # and society values came from the authenticated farmer callback, never
     # from a model tool argument.
+    tried_at = datetime.now(timezone.utc).isoformat()
     try:
-        technicians = await search_ai_technicians(
+        technicians, fetched_at = await search_ai_technicians_timed(
             union_code=farmer.union_code,
             society_code=farmer.society_code,
             force_refresh=force_refresh,
@@ -293,14 +311,14 @@ async def _get_ai_technicians_for_farmer(
             extra={"event": "ai_technician_lookup_failed", "step": "farmer_context", "error_type": type(exc).__name__},
         )
         _record_lookup("ai_technicians", reason(exc))
-        return None, "AI technician details could not be fetched right now."
+        return None, "AI technician details could not be fetched right now.", tried_at
     if technicians is None:
         _record_lookup("ai_technicians", "no answer")
-        return None, "AI technician details could not be fetched right now."
+        return None, "AI technician details could not be fetched right now.", tried_at
     _record_lookup("ai_technicians")
 
     if not technicians:
-        return [], None
+        return [], None, fetched_at
 
     unique_technicians: dict[str, str] = {}
     for technician in technicians:
@@ -314,10 +332,12 @@ async def _get_ai_technicians_for_farmer(
             f"**user_id:** {technician.userId}"
         )
 
-    return list(unique_technicians.values()), None
+    return list(unique_technicians.values()), None, fetched_at
 
 
-_TechnicianLookup = Callable[[FarmerModel], Awaitable[tuple[list[str] | None, str | None]]]
+_TechnicianLookup = Callable[
+    [FarmerModel], Awaitable[tuple[list[str] | None, str | None, str | None]]
+]
 
 
 async def _append_ai_technicians_markdown(
@@ -339,10 +359,18 @@ async def _append_ai_technicians_markdown(
 
     lines.append("### Available AI technicians")
 
-    technician_lines, error_message = await lookup(farmer)
+    technician_lines, error_message, fetched_at = await lookup(farmer)
     if error_message:
         lines.append(f"- {error_message}")
+        if fetched_at:
+            lines.append(
+                f"- **AI technician lookup last tried at:** {fetched_at}. A later request "
+                "retries this lookup. Do not say the society has no technicians."
+            )
         return
+
+    if fetched_at:
+        lines.append(f"- **AI technician list fetched at:** {fetched_at}")
 
     if technician_lines == []:
         lines.append("- No AI technicians were found for this society.")
@@ -429,7 +457,7 @@ async def get_farmer_context_bundle_by_mobile(
 async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) -> FarmerContextBundle:
     mobile = normalize_phone_to_mobile(mobile_number) or mobile_number
     try:
-        farmers = await fetch_authenticated_farmers(mobile)
+        farmers, profile_fetched_at = await fetch_authenticated_farmers_timed(mobile)
     except Exception as exc:
         lookups.record("farmer", reason(exc))
         raise
@@ -450,6 +478,20 @@ async def _build_farmer_context_bundle(mobile_number: str, lookups: _Lookups) ->
         f"- **Requested mobile number:** `{mobile}`",
         f"- **Matched farmer records:** {len(farmers)}",
     ]
+    # When this context's profile was fetched, from the response cache's own
+    # stamp (issue 598): the agent could not tell a fresh context from a
+    # hours-old cached one without it.
+    if profile_fetched_at:
+        age_hours = _fetched_age_hours(profile_fetched_at)
+        fetched_line = f"- **Farmer profile fetched at:** {profile_fetched_at}"
+        if age_hours is not None:
+            fetched_line += f" ({round(age_hours, 1)} hours ago)"
+        lines.append(fetched_line)
+    else:
+        lines.append(
+            "- **Farmer profile fetched at:** not recorded "
+            "(cached before fetch times were recorded)"
+        )
     header_end = len(lines)
     # Union scheme discovery is already an on_search tool in network mode.
     # Do not bypass the BPP by preloading the same Redis catalog directly into

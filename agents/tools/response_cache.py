@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -119,6 +120,34 @@ async def get_or_load(
     successful live call.  Exceptions from ``loader`` propagate and therefore
     can never become cached responses.
     """
+    value, _ = await get_or_load_timed(
+        policy=policy,
+        identity=identity,
+        loader=loader,
+        encode=encode,
+        decode=decode,
+        is_negative=is_negative,
+        force_refresh=force_refresh,
+    )
+    return value
+
+
+async def get_or_load_timed(
+    *,
+    policy: ResponseCachePolicy,
+    identity: Mapping[str, object],
+    loader: Callable[[], Awaitable[T]],
+    encode: Callable[[T], Any],
+    decode: Callable[[Any], T],
+    is_negative: Callable[[T], bool],
+    force_refresh: bool = False,
+) -> tuple[T, str | None]:
+    """get_or_load, plus when the response was fetched (issue 598).
+
+    The stamp is written with the entry, so a cache hit reports the age of the
+    cached response, not of the read. Entries cached before stamps existed
+    report None.
+    """
     key = _cache_key(policy, identity)
     if not force_refresh:
         store = _prefetched.get()
@@ -134,7 +163,7 @@ async def get_or_load(
                 try:
                     if not isinstance(cached, dict) or cached.get("version") != _CACHE_VERSION:
                         raise ValueError("unsupported cache envelope")
-                    return decode(cached["value"])
+                    return decode(cached["value"]), cached.get("fetchedAt")
                 except Exception as exc:
                     logger.warning(
                         "Ignoring invalid %s response cache entry: %s",
@@ -144,14 +173,15 @@ async def get_or_load(
                     await _discard_invalid_entry(key)
 
     value = await loader()
+    fetched_at = datetime.now(timezone.utc).isoformat()
     ttl = policy.negative_ttl_seconds if is_negative(value) else policy.ttl_seconds
     try:
         await cache.set(
             key,
-            {"version": _CACHE_VERSION, "value": encode(value)},
+            {"version": _CACHE_VERSION, "value": encode(value), "fetchedAt": fetched_at},
             ttl=ttl,
             namespace=_CACHE_NAMESPACE,
         )
     except Exception as exc:
         logger.warning("Agent response cache write failed for %s: %s", policy.name, exc)
-    return value
+    return value, fetched_at
