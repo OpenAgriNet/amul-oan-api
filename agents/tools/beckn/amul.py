@@ -28,6 +28,7 @@ from agents.tools.response_cache import (
     FARMER_CACHE_POLICY,
     ResponseCachePolicy,
     get_or_load,
+    get_or_load_timed,
 )
 from agents.tools.beckn.operations import (
     BecknActionResult,
@@ -256,15 +257,16 @@ async def _fetch_authenticated_farmers_live(
     return _farmer_models_from_payload(primary, authenticated_mobile=mobile)
 
 
-async def fetch_authenticated_farmers(
+async def fetch_authenticated_farmers_timed(
     mobile: str,
     *,
     session_id: Optional[str] = None,
     tool_call_id: Optional[str] = None,
     force_refresh: bool = False,
-) -> list[FarmerModel]:
-    """Fetch PashuGPT accounts, reusing a recent successful Beckn response."""
-    return await get_or_load(
+) -> tuple[list[FarmerModel], Optional[str]]:
+    """fetch_authenticated_farmers, plus when the (possibly cached) response
+    was fetched, for the freshness chat's farmer context reports (issue 598)."""
+    return await get_or_load_timed(
         policy=FARMER_CACHE_POLICY,
         identity={"mobile": mobile},
         loader=lambda: _fetch_authenticated_farmers_live(
@@ -277,6 +279,23 @@ async def fetch_authenticated_farmers(
         is_negative=lambda value: not value,
         force_refresh=force_refresh,
     )
+
+
+async def fetch_authenticated_farmers(
+    mobile: str,
+    *,
+    session_id: Optional[str] = None,
+    tool_call_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> list[FarmerModel]:
+    """Fetch PashuGPT accounts, reusing a recent successful Beckn response."""
+    farmers, _ = await fetch_authenticated_farmers_timed(
+        mobile,
+        session_id=session_id,
+        tool_call_id=tool_call_id,
+        force_refresh=force_refresh,
+    )
+    return farmers
 
 
 def authenticated_accounts(farmers: Iterable[FarmerModel]) -> list[AuthenticatedFarmerAccount]:
@@ -690,16 +709,17 @@ async def _search_ai_technicians_live(
     return technicians
 
 
-async def search_ai_technicians(
+async def search_ai_technicians_timed(
     *,
     union_code: str,
     society_code: str,
     session_id: Optional[str] = None,
     tool_call_id: Optional[str] = None,
     force_refresh: bool = False,
-) -> list[AITechnicianRecord]:
-    """Discover AI technicians, reusing a recent successful Beckn response."""
-    return await get_or_load(
+) -> tuple[list[AITechnicianRecord], Optional[str]]:
+    """search_ai_technicians, plus when the (possibly cached) response was
+    fetched, for the freshness chat's farmer context reports (issue 598)."""
+    return await get_or_load_timed(
         policy=AI_TECHNICIAN_CACHE_POLICY,
         identity={"union_code": union_code, "society_code": society_code},
         loader=lambda: _search_ai_technicians_live(
@@ -713,6 +733,25 @@ async def search_ai_technicians(
         is_negative=lambda value: not value,
         force_refresh=force_refresh,
     )
+
+
+async def search_ai_technicians(
+    *,
+    union_code: str,
+    society_code: str,
+    session_id: Optional[str] = None,
+    tool_call_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> list[AITechnicianRecord]:
+    """Discover AI technicians, reusing a recent successful Beckn response."""
+    technicians, _ = await search_ai_technicians_timed(
+        union_code=union_code,
+        society_code=society_code,
+        session_id=session_id,
+        tool_call_id=tool_call_id,
+        force_refresh=force_refresh,
+    )
+    return technicians
 
 
 async def fetch_milk_collection(

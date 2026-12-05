@@ -53,7 +53,7 @@ async def test_chat_context_uses_directed_beckn_farmer_animal_and_banas_callback
             "farmerCode": "F1",
             "farmerName": "Farmer One",
             "tagNo": "TAG-OWNED",
-        })]
+        })], None
 
     async def animal(tag, **kwargs):
         calls.append(("animal", tag, kwargs["union_code"]))
@@ -65,12 +65,12 @@ async def test_chat_context_uses_directed_beckn_farmer_animal_and_banas_callback
 
     async def technicians(**kwargs):
         calls.append(("ait", kwargs["union_code"], kwargs["society_code"]))
-        return []
+        return [], None
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
     monkeypatch.setattr(farmer_context, "fetch_animal_profile", animal)
     monkeypatch.setattr(farmer_context, "fetch_banas_visits", visits)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
 
     bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
     markdown, unions, _location = bundle.markdown, bundle.unions, bundle.location
@@ -86,12 +86,59 @@ async def test_chat_context_uses_directed_beckn_farmer_animal_and_banas_callback
     ]
 
 
+PROFILE_STAMP = "2026-12-05T07:00:00+00:00"
+TECHNICIAN_STAMP = "2026-12-05T09:30:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_chat_context_says_when_profile_and_technicians_were_fetched(monkeypatch):
+    """Issue 598: the chat context comes from the Beckn response caches and
+    never said how old it was. It now carries both fetch times."""
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Banas", "unionCode": "U-BANAS", "societyCode": "S1",
+            "farmerCode": "F1", "farmerName": "Farmer One", "tagNo": "TAG-OWNED",
+        })], PROFILE_STAMP
+
+    async def technicians(**kwargs):
+        return [], TECHNICIAN_STAMP
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
+
+    bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
+
+    assert f"Farmer profile fetched at:** {PROFILE_STAMP}" in bundle.markdown
+    assert f"AI technician list fetched at:** {TECHNICIAN_STAMP}" in bundle.markdown
+
+
+@pytest.mark.asyncio
+async def test_chat_context_failed_technician_lookup_says_when_it_was_last_tried(monkeypatch):
+    async def farmers(mobile, **kwargs):
+        return [FarmerModel.model_validate({
+            "unionName": "Banas", "unionCode": "U-BANAS", "societyCode": "S1",
+            "farmerCode": "F1", "farmerName": "Farmer One",
+        })], PROFILE_STAMP
+
+    async def technicians(**kwargs):
+        raise RuntimeError("upstream down")
+
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
+
+    bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
+
+    assert "AI technician details could not be fetched right now" in bundle.markdown
+    assert "AI technician lookup last tried at:**" in bundle.markdown
+    assert "Do not say the society has no technicians" in bundle.markdown
+
+
 @pytest.mark.asyncio
 async def test_chat_context_reports_explicit_farmer_not_found(monkeypatch):
     async def farmers(_mobile, **_kwargs):
-        return []
+        return [], None
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
 
     bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
     markdown, unions, location = bundle.markdown, bundle.unions, bundle.location
@@ -112,7 +159,7 @@ async def test_chat_context_preserves_farmer_and_animal_when_visit_lookup_fails(
             "farmerName": "Farmer One",
             "district": "Banaskantha",
             "tagNo": "TAG-OWNED",
-        })]
+        })], None
 
     async def animal(tag, **kwargs):
         return AnimalModel.model_validate({"tagNumber": tag, "breed": "Gir"})
@@ -121,12 +168,12 @@ async def test_chat_context_preserves_farmer_and_animal_when_visit_lookup_fails(
         raise RuntimeError("visit provider unavailable")
 
     async def technicians(**kwargs):
-        return []
+        return [], None
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
     monkeypatch.setattr(farmer_context, "fetch_animal_profile", animal)
     monkeypatch.setattr(farmer_context, "fetch_banas_visits", visits)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
 
     bundle = await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")
     markdown, unions, location = bundle.markdown, bundle.unions, bundle.location
@@ -149,7 +196,7 @@ async def test_operated_visits_are_capped_newest_first(monkeypatch):
         return [FarmerModel.model_validate({
             "unionName": "Banas", "unionCode": "U1", "societyCode": f"S{r}",
             "farmerCode": f"F{r}", "tagNo": tags[r * 10:(r + 1) * 10],
-        }) for r in range(2)]
+        }) for r in range(2)], None
 
     async def animal(tag, **kwargs):
         return AnimalModel.model_validate({"tagNumber": tag})
@@ -162,12 +209,12 @@ async def test_operated_visits_are_capped_newest_first(monkeypatch):
         }) for d in range(1, 11)]
 
     async def technicians(**kwargs):
-        return []
+        return [], None
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", farmers)
     monkeypatch.setattr(farmer_context, "fetch_animal_profile", animal)
     monkeypatch.setattr(farmer_context, "fetch_banas_visits", visits)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", technicians)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", technicians)
 
     markdown = (await farmer_context.get_farmer_context_bundle_by_mobile("9000000000")).markdown
 

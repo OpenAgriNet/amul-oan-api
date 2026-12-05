@@ -59,9 +59,9 @@ class TestFarmerLocationCollection:
         import agents.farmer_context as fc
 
         async def _fake_get(mobile, **kwargs):
-            return [FarmerModel(district="Banas Kantha", village="Dama", state="Gujarat")]
+            return [FarmerModel(district="Banas Kantha", village="Dama", state="Gujarat")], None
 
-        monkeypatch.setattr(fc, "fetch_authenticated_farmers", _fake_get)
+        monkeypatch.setattr(fc, "fetch_authenticated_farmers_timed", _fake_get)
         bundle = await fc.get_farmer_context_bundle_by_mobile("9876543210")
         assert bundle.location["district"] == "banas kantha"
         assert bundle.found is True
@@ -73,9 +73,9 @@ class TestFarmerLocationCollection:
         import agents.farmer_context as fc
 
         async def _fake_get(mobile, **kwargs):
-            return None
+            return [], None
 
-        monkeypatch.setattr(fc, "fetch_authenticated_farmers", _fake_get)
+        monkeypatch.setattr(fc, "fetch_authenticated_farmers_timed", _fake_get)
         bundle = await fc.get_farmer_context_bundle_by_mobile("1")
         assert bundle.unions == [] and bundle.location == {}
         assert bundle.found is False

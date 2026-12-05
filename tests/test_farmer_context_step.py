@@ -57,10 +57,11 @@ def _farmer_context(monkeypatch, *, union="Kaira", cvcc=None, farmers=None, tech
     async def _farmers(mobile, **_kw):
         if isinstance(farmers, BaseException):
             raise farmers
-        return farmers if farmers is not None else [FarmerModel.model_validate({
+        value = farmers if farmers is not None else [FarmerModel.model_validate({
             "unionName": union, "unionCode": "2021", "societyCode": "S1", "farmerCode": "F1",
             "farmerName": "Test Farmer", "tagNo": ", ".join(TAGS),
         })]
+        return value, None
 
     async def _animal(tag, **_kw):
         return AnimalModel.model_validate({"tagNumber": tag, "breed": "Gir"})
@@ -73,16 +74,16 @@ def _farmer_context(monkeypatch, *, union="Kaira", cvcc=None, farmers=None, tech
     async def _technicians(**_kw):
         if isinstance(technicians, BaseException):
             raise technicians
-        return list(technicians)
+        return list(technicians), None
 
     async def _banas(tag, **_kw):
         return []
 
-    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers", _farmers)
+    monkeypatch.setattr(farmer_context, "fetch_authenticated_farmers_timed", _farmers)
     monkeypatch.setattr(farmer_context, "fetch_animal_profile", _animal)
     monkeypatch.setattr(farmer_context, "fetch_cvcc_health", _cvcc)
     monkeypatch.setattr(farmer_context, "fetch_banas_visits", _banas)
-    monkeypatch.setattr(farmer_context, "search_ai_technicians", _technicians)
+    monkeypatch.setattr(farmer_context, "search_ai_technicians_timed", _technicians)
 
 
 def _build(monkeypatch, client):
